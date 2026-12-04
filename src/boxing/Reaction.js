@@ -118,6 +118,16 @@ export class Reaction {
   }
 
   /**
+   * Footwork from the guard (a step clip; its root travel moves him). Ignored unless he is in his guard.
+   * @param {string} clip
+   */
+  step(clip) {
+    if (this.state !== 'guard' || !this.meta[clip]) return;
+    this.play(clip, 0, 0.25, false);
+    this.state = 'react';
+  }
+
+  /**
    * @param {number} dt
    * @param {number} dazed 0..1 (Damage.dazed)
    */

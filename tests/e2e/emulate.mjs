@@ -89,7 +89,8 @@ try {
       text: document.getElementById('loadText').textContent, bar: document.getElementById('loadBar').value,
       play: document.getElementById('bPlay').disabled, scan: document.getElementById('bScan').disabled, probe: document.getElementById('bProbe').disabled,
       gone: ['bSpot', 'bDefend'].every((id) => !document.getElementById(id)),
-      models: m ? Object.keys(m) : null, kit: !!k && k.stepName === 'idle',
+      models: m ? Object.keys(m) : null, data: p.assets && p.assets.data ? Object.keys(p.assets.data) : null, kit: !!k && k.stepName === 'idle',
+      boxer: k && k.boxer ? { clips: Object.keys(k.boxer.actions).length, gore: k.boxer.gore.ok, why: k.boxer.gore.why, warmed: warmed.has(k.boxer.root) && warmed.has(k.boxer.gore.drops) } : { error: k && k.boxerError },
       warmed: !!k && warmed.has(k.world.occluder) && warmed.has(k.world.overlay) && warmed.has(k.world.meshOccluder) && warmed.has(k.scanTint.mesh) && warmed.has(a.card.mesh),
       restored: !!k && !k.scanTint.mesh.visible,
       env: { set: !!a.gfx.scene.environment, same: a.gfx.scene.environment === a.gfx.envTexture, intensity: a.gfx.scene.environmentIntensity, lighting: a.gfx.lighting },
@@ -104,7 +105,8 @@ try {
   const during = pre.trace.filter((e) => /^Loading \d+%$/.test(e.text) && e.text !== 'Loading 100%');
   ok('preload: Enter MR, Scan house and Probe disabled while loading; Enter MR enabled only after the warm-up', !pre.play && !pre.scan && !pre.probe && /^Ready/.test(pre.text)
     && during.every((e) => e.play && e.scan && e.probe && e.bounds) && pre.trace.filter((e) => !e.play || !e.scan).every((e) => /^Ready/.test(e.text)), `${during.length} updates; ${pre.text}`);
-  ok('preload (b0.1): no gun, soldier or sound assets; the shooter\'s buttons are gone', Array.isArray(pre.models) && pre.models.length === 0 && pre.gone, JSON.stringify(pre.models));
+  ok('preload (b0.2): the boxer model and its hitbox/gore data, no shooter assets; the shooter\'s buttons are gone', JSON.stringify(pre.models) === '["boxer"]' && JSON.stringify(pre.data) === '["boxer_gore"]' && pre.gone, JSON.stringify([pre.models, pre.data]));
+  ok('preload: the boxer is built at load (clips, gore sim, drops) and in the warm-up draw', pre.boxer && pre.boxer.clips >= 30 && pre.boxer.gore && pre.boxer.warmed, JSON.stringify(pre.boxer));
   ok('preload: the house session is built at load (world, learner, scan tint)', pre.kit);
   ok('preload: the occluders, the dev overlay, the scan tint and the card are in the warm-up draw, then hidden again', pre.warmed && pre.restored);
   ok('preload: the room environment map is set before the warm-up (PMREM)', pre.env.set && pre.env.same && pre.env.intensity > 0, JSON.stringify(pre.env));
@@ -318,7 +320,9 @@ try {
     const gl = window.__app.gfx.gl, C = window.__glCount = { tex: 0, texNames: {}, readPixels: 0, getBufferSubData: 0, fence: 0 };
     for (const n of ['texImage2D', 'texSubImage2D', 'texImage3D', 'texSubImage3D', 'compressedTexImage2D', 'compressedTexSubImage2D', 'texStorage2D', 'texStorage3D', 'copyTexSubImage2D']) {
       const o = gl[n].bind(gl);
-      gl[n] = (...a) => { C.tex++; C.texNames[n] = (C.texNames[n] || 0) + 1; return o(...a); };
+      // the boxer's skinning matrices (three's bone texture, 16 KB, rewritten every frame) are not an asset upload
+      const bones = window.__app.play.boxer ? window.__app.play.boxer.meshes.map((m) => m.skeleton.boneMatrices) : [];
+      gl[n] = (...a) => { if (bones.some((b) => a.includes(b))) { C.bones = (C.bones || 0) + 1; return o(...a); } C.tex++; C.texNames[n] = (C.texNames[n] || 0) + 1; return o(...a); };
     }
     for (const n of ['readPixels', 'getBufferSubData', 'fenceSync']) { const o = gl[n].bind(gl); gl[n] = (...a) => { C[n === 'fenceSync' ? 'fence' : n]++; return o(...a); }; }
   });
@@ -331,15 +335,16 @@ try {
       visible: a.gfx.scene.children.filter((o) => o.visible && (o.isMesh || o.isLineSegments) && o !== k.world.occluder && o !== k.world.meshOccluder).map((o) => o.name || o.type),
       gm: rec.spaceSnapshot && rec.spaceSnapshot.globalMesh ? { encoding: rec.spaceSnapshot.globalMesh.encoding, data: typeof rec.spaceSnapshot.globalMesh.data === 'string' ? rec.spaceSnapshot.globalMesh.data.length : 0,
         tris: rec.spaceSnapshot.globalMesh.triangleCount } : null,
-      run: { running: a.perf.running, label: a.perf.runLabel } };
+      run: { running: a.perf.running, label: a.perf.runLabel },
+      boxer: k.boxer && { visible: k.boxer.root.visible, placed: k.boxerPlaced, dist: Math.hypot(k.boxer.root.position.x - k.player.head.x, k.boxer.root.position.z - k.player.head.z), at: rec.play.boxerAt } };
   });
   ok('play: whole house by default: `unbounded` requested (IWER grants it) and the Roam world build', g0.req.includes('unbounded') && ['unbounded', 'local-floor'].includes(g0.space) && g0.worldRoam
     && g0.play.mode === 'roam', `${g0.space}; ${g0.req.join(',')}; ${g0.rooms} rooms`);
   report.space = g0.space;
-  ok('play: systems in the contract order (input, world, player, audio, ui, render)', g0.loop.join(',') === 'input,world,player,audio,ui'
-    && g0.systems.join(',') === 'input,world,player,audio,ui,render', g0.systems.join(' → '));
-  ok('play (b0.1): once the house is ready nothing is in the view (no card, no tint, no HUD; only the depth-only occluders)', !g0.card && !g0.tint && g0.visible.length === 0,
-    JSON.stringify(g0.visible));
+  ok('play: systems in the contract order (input, world, player, boxing, audio, ui, render)', g0.loop.join(',') === 'input,world,player,boxing,audio,ui'
+    && g0.systems.join(',') === 'input,world,player,boxing,audio,ui,render', g0.systems.join(' → '));
+  ok('play (b0.2): once the house is ready only the boxer is in the view (no card, no tint, no HUD; the depth-only occluders; his blood drops and splats, none yet)', !g0.card && !g0.tint
+    && g0.visible.every((n) => n === 'bloodDrops' || n === 'bloodSplats') && g0.boxer && g0.boxer.visible && g0.boxer.dist > 0.6 && g0.boxer.dist < 1.5, JSON.stringify([g0.visible, g0.boxer]));
   // the build ran in the world worker; the main thread only copied, committed and uploaded in slices
   const wb = g0.play.world.async, wr = g0.play.world.report;
   ok('play: the world was built in the worker (global mesh, BVH, statics); the main thread\'s world step stayed short during the build',
@@ -366,6 +371,70 @@ try {
   const au1 = await waitFor(() => { const au = window.__app.play.audio, A = window.__app.rec.audio; return A.gestureResumes > 0 && au.state === 'running' && { ...A, state: au.state }; }, null, 4000);
   await page.evaluate(() => { window.__app.play.audio._resumeAt = 0; });
   ok('play: an XR select resumes a suspended audio context', !!au1, au1 && `first ${au1.firstGesture}, ${au1.gestureResumes} resumes, now ${au1.state}`);
+
+  // ---- Boxing (b0.2): real controller motion against his hitboxes. The emulator runs ~12 fps, so a punch is the
+  // glove jumping in one frame (~0.5 m / 84 ms ≈ 6 m/s): the swept test must still find the first touch.
+  const jab = async (hand, bone, stopShort) => page.evaluate(async ([h, b, short]) => {
+    const THREE = await import('three');
+    const k = window.__app.play, B = k.boxer, c = window.__iwer.controllers[h];
+    // back in guard and settled (a knockdown holds him down up to ~9 s; after a reaction he may step back in)
+    for (let i = 0, still = 0; i < 200 && still < 6; i++) { await new Promise((r) => setTimeout(r, 100)); still = B.reaction.state === 'guard' ? still + 1 : 0; }
+    // hold his pose while the punch is aimed and thrown (headless frames are long; his guard sways several cm a frame)
+    B.mixer.timeScale = 0;
+    const T = B.bones[B.bones.findIndex((x) => x.name === b)].getWorldPosition(new THREE.Vector3());
+    const D = new THREE.Vector3(T.x - k.player.head.x, 0, T.z - k.player.head.z).normalize();
+    const blows = B.blows, wait = (ms) => new Promise((r) => setTimeout(r, ms));
+    // the glove sits at the grip pose, a little off the controller's origin: aim the grip, not the controller
+    const G = B.strike.gloves[h === 'left' ? 0 : 1], off = new THREE.Vector3();
+    const at = (d) => c.position.set(T.x - D.x * d - off.x, T.y - D.y * d - off.y, T.z - D.z * d - off.z);
+    at(0.55); await wait(400);
+    off.set(G.p[0] - c.position.x, G.p[1] - c.position.y, G.p[2] - c.position.z);
+    at(0.55); await wait(100);
+    if (b === 'mixamorigHead') {
+      // his guard covers the face from straight in front: find an open line (around or over the gloves) now, as a
+      // boxer would, and throw at once
+      const D0 = D.clone(), want = B.hb.regions.indexOf('head') >= 0;
+      search: for (const yaw of [0, 0.35, -0.35, 0.6, -0.6]) for (const pitch of [0, -0.25, -0.45, 0.25]) {
+        const v = D0.clone().applyAxisAngle(new THREE.Vector3(0, 1, 0), yaw); v.y = Math.sin(pitch); v.normalize();
+        const h0 = B.hb.sweep(T.x - v.x * 0.55, T.y - v.y * 0.55, T.z - v.z * 0.55, T.x + v.x * 0.06, T.y + v.y * 0.06, T.z + v.z * 0.06, 0.065);
+        if (want && h0 && B.hb.regions[h0.capsule] === 'head') { D.copy(v); break search; }
+      }
+      at(0.55); await wait(60);
+    }
+    let end = -0.06; // follow through 6 cm past the joint
+    if (short) { // or stop 10 cm (his guard bobs, and a headless frame is long) before the first thing the glove would touch (his guard or his face)
+      const hit = B.hb.sweep(T.x - D.x * 0.55, T.y - D.y * 0.55, T.z - D.z * 0.55, T.x + D.x * 0.06, T.y + D.y * 0.06, T.z + D.z * 0.06, 0.065);
+      end = hit ? 0.55 - hit.t * 0.61 + 0.1 : 0.3;
+    }
+    at(end); await wait(150); B.mixer.timeScale = 1; await wait(250);
+    const out = { blows: B.blows - blows, last: { ...B.lastBlow }, state: B.reaction.state, clip: B.reaction.clip, dir: D.toArray().map((x) => +x.toFixed(2)) };
+    at(0.55); await wait(300);
+    c.position.set(h === 'left' ? -0.25 : 0.25, 1.5, -0.4);
+    return out;
+  }, [hand, bone, stopShort]);
+  const bx0 = await page.evaluate(() => { const B = window.__app.play.boxer; return B && { blows: B.blows, ticks: B.gore.ticks }; });
+  const miss = await jab('right', 'mixamorigHead', true);
+  ok('boxing: a punch that stops short of his face touches nothing (no blow in the air)', bx0 && miss.blows === 0, JSON.stringify(miss));
+  const hHead = await jab('right', 'mixamorigHead', false);
+  ok('boxing: a straight to the face lands once, on a face zone, and he reacts', hHead.blows === 1 && /^(nose|mouth|chin|jaw_|brow_|eye_|cheek_|forehead|temple_)/.test(hHead.last.zone)
+    && hHead.last.speed > 1.2 && ['react', 'falling', 'pending'].includes(hHead.state), JSON.stringify(hHead));
+  await page.waitForTimeout(1500);
+  const hBody = await jab('left', 'mixamorigSpine1', false);
+  ok('boxing: a body shot lands on his torso (or his guard)', hBody.blows === 1 && /^(solar|stomach|liver|spleen|ribs_|chest|guard)/.test(hBody.last.zone), JSON.stringify(hBody));
+  await page.waitForTimeout(800);
+  const gore = await page.evaluate(async () => {
+    const THREE = await import('three');
+    const B = window.__app.play.boxer, G = B.gore, r = window.__app.gfx.renderer, N = 512;
+    if (!G.ok) return { ok: false, why: G.why };
+    const buf = new Uint16Array(N * N * 4);
+    r.readRenderTargetPixels(G.dmg[G.cur], 0, 0, N, N, buf);
+    let red = 0, swell = 0, texels = 0;
+    for (let i = 0; i < N * N; i++) { const v = THREE.DataUtils.fromHalfFloat(buf[i * 4]); if (v > 0.01) texels++; red += v; swell += THREE.DataUtils.fromHalfFloat(buf[i * 4 + 3]); }
+    return { ok: true, ticks: G.ticks, simMaxMs: G.simMaxMs, red: +red.toFixed(1), swell: +swell.toFixed(2), texels, report: B.report() };
+  });
+  ok('boxing: the blows bruise him on the GPU (damage map painted around the contacts, the sim ticking)', gore.ok && gore.ticks > bx0.ticks && gore.texels > 20 && gore.red > 1,
+    JSON.stringify(gore));
+  report.boxing = gore;
 
   // ---- Roam: a reference-space reset with a transform once the house is ready: the world moved and rebuilt in the
   // worker, one warm draw, ready again; then the inverse reset puts it back

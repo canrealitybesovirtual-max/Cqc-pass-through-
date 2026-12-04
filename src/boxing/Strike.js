@@ -6,7 +6,8 @@
  * - A hit needs the glove to arrive from clear air: after a contact the glove is locked until it has backed off the
  *   struck capsule (no scoring by pushing a glove through a body, and a glove resting on the guard never hits).
  * - Impact speed is the approach speed along the surface normal, relative to the moving body (m/s). Below
- *   `MIN_SPEED` a contact is a touch, not a blow.
+ *   `MIN_SPEED` a contact is a touch, not a blow, and the glove itself must be driving in (≥ half that): his guard
+ *   or head moving into a held glove is not a punch.
  * - The punch type is read from the glove's path in the boxer's frame over the last ~90 ms: rising steeply = uppercut,
  *   mostly sideways = hook, else straight. The hand that threw it is known.
  */
@@ -17,6 +18,8 @@ export const GLOVE_R = 0.065;
 export const MIN_SPEED = 1.2;
 /** The glove must back off this far (m) from the struck capsule before it can land again. */
 export const RELEASE = 0.03;
+/** Faster than this (m/s) is a tracking jump, not a hand. */
+export const MAX_SPEED = 20;
 const HIST = 8; // frames of path for the punch type
 
 /** @typedef {'straight'|'hook'|'uppercut'} PunchType */
@@ -55,7 +58,10 @@ export class Glove {
     if (!grip) { this.has = false; return; }
     this.prev[0] = this.p[0]; this.prev[1] = this.p[1]; this.prev[2] = this.p[2];
     this.p[0] = grip[12]; this.p[1] = grip[13]; this.p[2] = grip[14];
-    if (!this.has) { this.prev.set(this.p); this.has = true; this.hv.fill(0); }
+    // tracking regained or a jump no hand can make (> 20 m/s; a pro's punch peaks ~12 m/s): no path this frame
+    if (!this.has || Math.hypot(this.p[0] - this.prev[0], this.p[1] - this.prev[1], this.p[2] - this.prev[2]) > MAX_SPEED * (dt > 1e-4 ? dt : 1 / 72)) {
+      this.prev.set(this.p); this.has = true; this.hv.fill(0); this.lock = -1;
+    }
     const k = (this.hi = (this.hi + 1) % HIST) * 3, idt = dt > 1e-4 ? 1 / dt : 72;
     this.hv[k] = (this.p[0] - this.prev[0]) * idt; this.hv[k + 1] = (this.p[1] - this.prev[1]) * idt; this.hv[k + 2] = (this.p[2] - this.prev[2]) * idt;
   }
@@ -100,7 +106,9 @@ export class Strike {
     if (!h) return null;
     g.lock = h.capsule;
     const speed = -(h.vx * h.nx + h.vy * h.ny + h.vz * h.nz);
-    if (speed < MIN_SPEED) { this.touches++; return null; }
+    // and the glove itself must be driving in: his hand or head swinging into a held glove is his motion, not a punch
+    const k = g.hi * 3, own = -(g.hv[k] * h.nx + g.hv[k + 1] * h.ny + g.hv[k + 2] * h.nz);
+    if (speed < MIN_SPEED || own < MIN_SPEED * 0.5) { this.touches++; return null; }
     // punch type from the recent path (mean velocity), in the boxer's frame: toward him is -facing
     let vx = 0, vy = 0, vz = 0;
     for (let i = 0; i < HIST; i++) { vx += g.hv[i * 3]; vy += g.hv[i * 3 + 1]; vz += g.hv[i * 3 + 2]; }

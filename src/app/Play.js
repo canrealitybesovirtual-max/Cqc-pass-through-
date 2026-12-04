@@ -12,6 +12,8 @@ import { HitRays } from '../learn/HitRays.js';
 import { applyScan } from '../learn/overlay.js';
 import { DepthTap } from '../xr/DepthTap.js';
 import { ScanTint } from '../ui/ScanTint.js';
+import { Boxer } from '../boxing/Boxer.js';
+import { parseGoreData } from '../boxing/GoreData.js';
 
 /**
  * The learned overlay as the world used it, for the record (so the desktop replay of the user's house can rebuild
@@ -52,10 +54,10 @@ function compactOverlay(ov) {
  *   A reset before the ready step goes back to capture silently.
  *   Exit: hold Y for EXIT_HOLD_S (the session ends from a timeout, never inside the frame callback).
  *
- * Systems, in the contract order (PerfMonitor names = PLAY_SYSTEMS): input → world → player → audio → ui → render.
+ * Systems, in the contract order (PerfMonitor names = PLAY_SYSTEMS): input → world → player → boxing → audio → ui → render.
  * Allocation-free per frame once ready (the one-time capture and builds and the 1/s drift check's browser poses aside).
  */
-export const PLAY_SYSTEMS = Object.freeze(['input', 'world', 'player', 'audio', 'ui', 'render']);
+export const PLAY_SYSTEMS = Object.freeze(['input', 'world', 'player', 'boxing', 'audio', 'ui', 'render']);
 
 /** Session steps. */
 export const STEP = Object.freeze({ IDLE: 0, CAPTURE: 1, WARM: 2, PLAY: 4, REALIGN: 8, REWARM: 9, BUILD: 10, COPY: 11, HOUSE: 12, SCAN: 13, POST: 14, SCANGO: 15 });
@@ -163,6 +165,14 @@ export class PlayKit {
     /** The walkthrough scan's floor tint (the only thing it shows in the view). */
     this.scanTint = new ScanTint();
     scene.add(this.scanTint.mesh);
+    // ── b0.2: the boxer (model + baked hitbox/gore data from the preload; built and warmed here) ──
+    /** @type {Boxer|null} */ this.boxer = null;
+    /** @type {string|undefined} */ this.boxerError = undefined;
+    const bm = assets && assets.models ? assets.models.boxer : null, bd = assets && assets.data ? assets.data.boxer_gore : null;
+    if (bm && bd) {
+      try { this.boxer = new Boxer({ renderer, scene, model: bm, gore: parseGoreData(bd) }); this.boxer.warmUp(); } catch (e) { this.boxer = null; this.boxerError = String(e); }
+    } else this.boxerError = 'boxer assets not loaded';
+    this.boxerPlaced = false;
     /** 'explicit' (the page's Scan house), 'auto' (scan when nothing is learned here yet), 'off'. */
     this.scanMode = 'auto';
     this.scanWanted = false;
@@ -223,7 +233,7 @@ export class PlayKit {
 
   /** Everything the warm-up must draw (all already in the scene). */
   warmObjects() {
-    return [...this.worldMeshes, this.scanTint.mesh];
+    return [...this.worldMeshes, this.scanTint.mesh, ...(this.boxer ? this.boxer.warmObjects() : [])];
   }
 
   /**
@@ -232,6 +242,7 @@ export class PlayKit {
    */
   setWarm(on) {
     this.scanTint.show(on);
+    if (this.boxer) this.boxer.setWarm(on);
   }
 
   /**
@@ -288,6 +299,8 @@ export class PlayKit {
     this.capJob.active = false;
     this._warmPart = 0;
     this.learner.begin({ session, space, liveDepth });
+    this.boxerPlaced = false;
+    if (this.boxer) this.boxer.hide();
   }
 
   /**
@@ -795,8 +808,40 @@ export class PlayKit {
     return [
       { name: 'world', update: (/** @type {number} */ dt, /** @type {number} */ t, /** @type {XRFrame} */ f) => this.worldUpdate(dt, t, f, c) },
       { name: 'player', update: (/** @type {number} */ dt, /** @type {number} */ t, /** @type {XRFrame} */ f) => P.update(dt, t, f, c) },
+      { name: 'boxing', update: (/** @type {number} */ dt, /** @type {number} */ t) => this.boxingUpdate(dt, t) },
       { name: 'audio', update: (/** @type {number} */ dt, /** @type {number} */ t, /** @type {XRFrame} */ f) => { if (this.audio) this.audio.update(dt, t, f, c); } },
     ];
+  }
+
+  /**
+   * The 'boxing' system: once the house is ready (and no scan is running), the boxer is placed in front of the player
+   * and fights from there.
+   * @param {number} dt @param {number} t ms
+   */
+  boxingUpdate(dt, t) {
+    const B = this.boxer, P = this.player;
+    if (!B || this.step !== STEP.PLAY || this.scanS.on || !P.valid) return;
+    if (!this.boxerPlaced) { this.placeBoxer(); if (!this.boxerPlaced) return; }
+    B.update(dt, t / 1000, this.ctx.input, P, this.world);
+  }
+
+  /** @private 1.2 m in front of the player (or the clearest nearby direction), on the floor, facing them */
+  placeBoxer() {
+    const B = /** @type {Boxer} */ (this.boxer), P = this.player, W = this.world;
+    const hx = P.head.x, hz = P.head.z, f = Math.atan2(P.flatForward.x, P.flatForward.z);
+    for (const d of [1.2, 1.0, 0.85]) {
+      for (const a of [0, 0.5, -0.5, 1, -1, 1.6, -1.6]) {
+        const x = hx + Math.sin(f + a) * d, z = hz + Math.cos(f + a) * d;
+        // a clear line at chest and knee height to the spot and 35 cm past it (his body and his step back)
+        const xb = hx + Math.sin(f + a) * (d + 0.35), zb = hz + Math.cos(f + a) * (d + 0.35);
+        if (W.built && !(W.segmentClear(hx, P.floorY + 1.3, hz, xb, P.floorY + 1.3, zb) && W.segmentClear(hx, P.floorY + 0.5, hz, xb, P.floorY + 0.5, zb))) continue;
+        const fy = W.built ? W.floorY(x, z) : P.floorY;
+        B.place(x, Number.isFinite(fy) ? fy : P.floorY, z, Math.atan2(hx - x, hz - z));
+        this.boxerPlaced = true;
+        if (this.rec && this.rec.play) this.rec.play.boxerAt = { x: r3(x), z: r3(z), d, a };
+        return;
+      }
+    }
   }
 
   /**
@@ -845,7 +890,10 @@ export class PlayKit {
           tapError: this.tapError, overlay: compactOverlay(this.learner.overlay()) };
       } catch (err) { rec.play.learn = { error: String(err) }; }
     }
+    if (rec && rec.play) rec.play.boxing = this.boxer ? this.boxer.report() : { error: this.boxerError };
     if (!rec) this.learner.end();
+    if (this.boxer) this.boxer.hide();
+    this.boxerPlaced = false;
     this.scanTint.show(false);
     this.scanS.on = false;
     this._bq.active = false;

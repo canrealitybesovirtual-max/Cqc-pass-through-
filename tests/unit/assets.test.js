@@ -13,10 +13,12 @@ const root = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
 const assetsDir = join(root, 'assets');
 const manifest = JSON.parse(readFileSync(join(assetsDir, 'manifest.json'), 'utf8'));
 
-test('the manifest matches the contract (b0.1: empty)', () => {
+test('the manifest matches the contract (b0.2: the boxer and his data file, sizes exact)', () => {
   assert.deepEqual(validateManifest(manifest), []);
-  assert.deepEqual(Object.keys(manifest.models), []);
-  assert.deepEqual(Object.keys(manifest.sounds), []);
+  assert.deepEqual(Object.keys(manifest.models), ['boxer']);
+  assert.deepEqual(Object.keys(manifest.data), ['boxer_gore']);
+  for (const f of [...Object.values(manifest.models), ...Object.values(manifest.data)]) assert.equal(manifest.bytes[f], statSync(join(assetsDir, f)).size, f);
+  assert.ok(validateManifest({ ...manifest, data: { x: '' } }).some((e) => e.includes('data.x')));
 });
 
 test('validateManifest reports missing pieces', () => {
@@ -29,7 +31,7 @@ test('validateManifest reports missing pieces', () => {
 });
 
 test('every listed file exists', () => {
-  for (const f of [...Object.values(manifest.models), ...Object.values(manifest.sounds).flat()]) assert.ok(statSync(join(assetsDir, f)).size > 0, f);
+  for (const f of [...Object.values(manifest.models), ...Object.values(manifest.data || {}), ...Object.values(manifest.sounds).flat()]) assert.ok(statSync(join(assetsDir, f)).size > 0, f);
 });
 
 test('planLoad fetches each model and each sound file once and sums the bytes', () => {
@@ -39,7 +41,7 @@ test('planLoad fetches each model and each sound file once and sums the bytes', 
   assert.equal(plan.sounds.length, 2, 'b.mp3 once');
   assert.equal(plan.totalBytes, 1030);
   assert.deepEqual(plan.soundKeys.hitLoud, ['b.mp3']);
-  assert.equal(planLoad(manifest).totalBytes, 0);
+  assert.equal(planLoad(manifest).totalBytes, Object.values(manifest.bytes).reduce((a, b) => a + b, 0));
 });
 
 test('soundBuffers gives every use after the first its own copy', () => {

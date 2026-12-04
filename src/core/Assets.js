@@ -6,7 +6,8 @@
  *
  * b0.1 (the boxing pivot): the manifest is empty (`models: {}`, `sounds: {}`);
  * the boxing build adds its own assets. Any model id and any sound key are
- * accepted; a model is kept as `{ scene }`.
+ * accepted; a model is kept as `{ scene, animations }`. b0.2: optional `data` = id → path of a raw binary file
+ * (kept as an ArrayBuffer in `assets.data[id]`, e.g. the boxer's gore/hitbox data).
  *
  * three.js and its add-ons are imported lazily inside load(), so the pure
  * helpers below (manifest checks, load plan, progress, sound buffers) import
@@ -18,7 +19,7 @@
  *   assets.models[id].scene; assets.sounds[key] -> ArrayBuffer[]
  */
 
-/** @typedef {{ scene: import('three').Group }} Model */
+/** @typedef {{ scene: import('three').Group, animations: import('three').AnimationClip[] }} Model */
 
 /**
  * Check a parsed manifest against the contract. Returns a list of problems
@@ -40,17 +41,22 @@ export function validateManifest(m) {
       if (!(Array.isArray(files) && files.length > 0 && files.every((f) => typeof f === 'string'))) errs.push(`sounds.${k}`);
     }
   }
+  if (m.data !== undefined) {
+    if (!m.data || typeof m.data !== 'object' || Array.isArray(m.data)) errs.push('data must be an object');
+    else for (const [id, url] of Object.entries(m.data)) if (typeof url !== 'string' || !url) errs.push(`data.${id} must be a path`);
+  }
   return errs;
 }
 
 /**
  * What to fetch: every model and every distinct sound file once.
  * @param {any} m manifest
- * @returns {{ models: { id: string, url: string, bytes: number }[], sounds: { url: string, bytes: number }[], soundKeys: Record<string, string[]>, totalBytes: number }}
+ * @returns {{ models: { id: string, url: string, bytes: number }[], data: { id: string, url: string, bytes: number }[], sounds: { url: string, bytes: number }[], soundKeys: Record<string, string[]>, totalBytes: number }}
  */
 export function planLoad(m) {
   const size = (/** @type {string} */ u) => (m.bytes && typeof m.bytes[u] === 'number' ? m.bytes[u] : 20000);
   const models = Object.entries(m.models || {}).map(([id, url]) => ({ id, url: /** @type {string} */ (url), bytes: size(/** @type {string} */ (url)) }));
+  const data = Object.entries(m.data || {}).map(([id, url]) => ({ id, url: /** @type {string} */ (url), bytes: size(/** @type {string} */ (url)) }));
   /** @type {Map<string, number>} */
   const uniq = new Map();
   /** @type {Record<string, string[]>} */
@@ -60,8 +66,8 @@ export function planLoad(m) {
     for (const f of /** @type {string[]} */ (files)) if (!uniq.has(f)) uniq.set(f, size(f));
   }
   const sounds = [...uniq.entries()].map(([url, bytes]) => ({ url, bytes }));
-  const totalBytes = models.reduce((a, x) => a + x.bytes, 0) + sounds.reduce((a, x) => a + x.bytes, 0);
-  return { models, sounds, soundKeys, totalBytes };
+  const totalBytes = models.reduce((a, x) => a + x.bytes, 0) + data.reduce((a, x) => a + x.bytes, 0) + sounds.reduce((a, x) => a + x.bytes, 0);
+  return { models, data, sounds, soundKeys, totalBytes };
 }
 
 /**
@@ -199,6 +205,8 @@ export class Assets {
     this.models = {};
     /** @type {Record<string, ArrayBuffer[]>} */
     this.sounds = {};
+    /** @type {Record<string, ArrayBuffer>} */
+    this.data = {};
     /** @type {any} */
     this.manifest = null;
     this.loaded = false;
@@ -220,7 +228,7 @@ export class Assets {
     const progress = new ProgressTracker(plan.totalBytes, plan.models.length, onProgress);
     progress.emit('manifest');
 
-    if (!plan.models.length && !plan.sounds.length) { this.loaded = true; progress.emit('done'); return this; } // nothing listed (b0.1)
+    if (!plan.models.length && !plan.sounds.length && !plan.data.length) { this.loaded = true; progress.emit('done'); return this; } // nothing listed (b0.1)
 
     const [{ GLTFLoader }, { KTX2Loader }, { MeshoptDecoder }] = await Promise.all([
       import('three/addons/loaders/GLTFLoader.js'),
@@ -231,7 +239,7 @@ export class Assets {
     const gltf = new GLTFLoader().setKTX2Loader(ktx2).setMeshoptDecoder(MeshoptDecoder);
 
     try {
-      const files = [...plan.models.map((x) => x.url), ...plan.sounds.map((x) => x.url)];
+      const files = [...plan.models.map((x) => x.url), ...plan.data.map((x) => x.url), ...plan.sounds.map((x) => x.url)];
       const bufs = await runLimited(files.map((u) => () => fetchBytes(`${this.base}${u}`, (n) => progress.bytes(n, u), opt)), 6);
       /** @type {Map<string, ArrayBuffer>} */
       const byUrl = new Map(files.map((u, i) => [u, bufs[i]]));
@@ -240,9 +248,10 @@ export class Assets {
         const res = await gltf.parseAsync(/** @type {ArrayBuffer} */ (byUrl.get(url)), `${this.base}${url.replace(/[^/]*$/, '')}`);
         const scene = /** @type {import('three').Group} */ (res.scene);
         scene.name = id;
-        this.models[id] = { scene };
+        this.models[id] = { scene, animations: res.animations || [] };
         progress.step(url);
       }
+      for (const { id, url } of plan.data) this.data[id] = /** @type {ArrayBuffer} */ (byUrl.get(url));
       this.sounds = soundBuffers(plan.soundKeys, byUrl);
     } finally {
       ktx2.dispose(); // transcoder workers are not needed after load

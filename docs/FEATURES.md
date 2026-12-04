@@ -2,6 +2,24 @@
 
 Each item moves through four statuses: **planned → implemented → desktop-tested → device-verified**. Anything that depends on a LIKELY or UNRELIABLE browser API is not done until it is device-verified on the Quest 3. Phases are defined in [PLAN.md](PLAN.md) §12.
 
+## b0.2: the boxer, exact hitboxes, hit reactions, blood and bruising
+
+A 1.75 m boxer (`assets/models/boxer.glb`, baked by `tools/assets/boxer/bake.mjs`) stands 0.85–1.2 m in front of you in the scanned room, turns to face you and steps in or back to keep range. You hit him with the controllers (no gloves model yet). His attacks come next build. Desktop: `npm test` (300) and the e2e (107 checks) pass. **Not run on the Quest yet.**
+
+| Item | Status | Notes |
+|---|---|---|
+| Boxer placed on the real floor, clear of furniture (chest and knee height), facing you; hidden outside play | desktop-tested | e2e |
+| Hitboxes: per-bone capsules from the bake; head, neck and torso solved exactly on ~7,900 baked surface points (brow, nose, chin, hoodie); glove = 6.5 cm sphere at the grip, swept frame to frame in each bone's moving frame | desktop-tested | e2e: a punch stopping short touches nothing; a face line that passes the guard lands on a face zone. The grip-to-fist offset is unverified on the device |
+| A blow needs ≥ 1.2 m/s approach speed and the glove itself driving in; locks until the glove backs off 3 cm; tracking jumps (> 20 m/s) ignored | desktop-tested | Node + e2e |
+| Damage: zones (16 head, 15 body), punch type (straight / hook / uppercut from the path), concussive and body load, knockdowns (3 = out), liver shot delay, cuts, nosebleed | desktop-tested (Node) | |
+| Reactions: clip picked by blow direction, started just before the head's peak; blocks; knockdown, kneel 4.5–8.5 s, get up; dazed guard; facial morphs | desktop-tested | e2e sees react / falling / down |
+| GPU skin sim (512², 30 Hz): bruise redness (blotchy) → purple hematoma over ~15 s → swelling that pushes the skin out; blood from cuts (a 2 cm split) and the nose runs downhill, meanders, is wiped and smeared by later blows, dries dark and matte; wet blood glossy | desktop-tested | e2e GPU readback; screenshots via `tools/assets/boxer/check-gore.mjs`. Sim cost on the device unknown (SwiftShader ~20 ms is CPU emulation) |
+| Blood drops: sized 0.2–2.5 mm, drag by Reynolds number, land as splats sized and stretched by impact on the floor, walls and furniture | desktop-tested (Node) | |
+
+### Ask in the headset (keep it short)
+
+Punch his face and body: does it only count on real contact (not in the air), do his reactions look right, do bruises / swelling / blood / splats appear, and is it smooth (any stutter)?
+
 ## b0.1: the pivot to an in-home boxing simulator (room-scan base)
 
 The project is now an **in-home boxing simulator**. b0.1 removes the shooter (v0.2–v0.6: guns, enemies, physics, the look, the watch, game modes) from the live build and keeps the room-scan base the boxing build will stand on. The shooter, its checklist and its tests are in git history (branch `wip`, v0.6; this file's v0.6 version lists every item it had). Nothing boxing-specific exists yet: the user supplies the boxer, gloves and other assets next.
