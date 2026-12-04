@@ -19,6 +19,8 @@ import sharp from 'sharp';
 import { encodeToKTX2 } from 'ktx2-encoder';
 import { encodeKTX2 } from '../lib/textures.mjs';
 import { MeshBVH } from '../../../src/world/MeshBVH.js';
+import { mat4Invert } from '../lib/geom.mjs';
+const mulPoint = (M, p) => [M[0] * p[0] + M[4] * p[1] + M[8] * p[2] + M[12], M[1] * p[0] + M[5] * p[1] + M[9] * p[2] + M[13], M[2] * p[0] + M[6] * p[1] + M[10] * p[2] + M[14]];
 
 const { chromium } = createRequire(import.meta.url)('playwright');
 const here = dirname(fileURLToPath(import.meta.url));
@@ -70,6 +72,14 @@ const res = await page.evaluate(async (clipNames) => {
     m.skeleton.bones.forEach((bn, i) => { const c = canon(bn), inv = m.skeleton.boneInverses[i];
       if (!bindInv.has(c)) bindInv.set(c, inv.clone()); else report.maxBindErr = Math.max(report.maxBindErr, bindInv.get(c).elements.reduce((s2, x, j) => s2 + Math.abs(x - inv.elements[j]), 0)); });
     report.meshes.push(m.name + ' ' + g.attributes.position.count / 3 + ' tris' + (isBody ? ' +' + g.morphAttributes.position.length + ' morphs' : ''));
+    if (isBody) {
+      // keep the 16 face shapes the fight uses (each kept target costs a texture fetch per vertex per eye)
+      const KEEP = ['Blink_Left', 'Blink_Right', 'BrowsDown_Left', 'BrowsDown_Right', 'BrowsUp_Left', 'BrowsUp_Right', 'Squint_Left', 'Squint_Right',
+        'Jaw_Down', 'MouthOpen', 'Frown_Left', 'Frown_Right', 'NoseScrunch_Left', 'NoseScrunch_Right', 'UpperLipUp_Left', 'UpperLipUp_Right'];
+      const dict = m.morphTargetDictionary;
+      for (const k of Object.keys(g.morphAttributes)) g.morphAttributes[k] = KEEP.map((n) => { const a = g.morphAttributes[k][dict[n]]; if (!a) throw new Error('missing morph ' + n); a.name = n; return a; });
+      report.keptMorphs = KEEP.length;
+    }
     if (isBody) parts.body = g; else parts.clothes.push(g);
   }
   report.mats = [...mats];
@@ -90,7 +100,7 @@ const res = await page.evaluate(async (clipNames) => {
   const names = new Set(allBones.map((b) => b.name));
   if (names.size !== allBones.length) throw new Error('duplicate bone names after cleanup');
   const hips = allBones.find((b) => b.name === 'mixamorigHips');
-  report.bones = allBones.length; report.morphs = Object.keys(body.morphTargetDictionary || {}).length; report.hipsY = hips.position.y; report.clips = [];
+  report.bones = allBones.length; report.morphs = 50; report.hipsY = hips.position.y; report.clips = [];
   ch.name = 'BoxerRoot';
   { const bb = new THREE.Box3(); ch.updateMatrixWorld(true); ch.traverse((o) => { if (o.isSkinnedMesh) bb.union(new THREE.Box3().setFromBufferAttribute(o.geometry.attributes.position)); }); report.srcHeight = bb.max.y - bb.min.y; } // bind-pose geometry (cm)
   const S = 1.75 / (report.srcHeight / 100); // the player's height (1.75 m), shoes and hair included
@@ -202,6 +212,22 @@ const res = await page.evaluate(async (clipNames) => {
     for (let i = 1; i < tr.values.length; i += 3) tr.values[i] -= lo * k;
     report.floor.push(c.name + ' ' + (lo * 100).toFixed(1) + 'cm');
   }
+  // ---- clip metadata for the runtime: where the head goes (reactions) and when/how far each fist reaches (punches) ----
+  report.clipMeta = {};
+  const head = bn('Head'), fistL = bn('LeftHand'), fistR = bn('RightHand');
+  for (const c of anims) {
+    pose(c, 0); const h0 = head.getWorldPosition(V()), l0 = fistL.getWorldPosition(V()), r0 = fistR.getWorldPosition(V());
+    let hm = 0, hp = h0.clone(), ht = 0, lr = -1e9, lt = 0, rr = -1e9, rt = 0;
+    for (let t = 0; t <= c.duration + 1e-6; t += 1 / 30) {
+      pose(c, t); const h = head.getWorldPosition(V()), d = h.distanceTo(h0);
+      if (t <= 0.8 && d > hm) { hm = d; hp = h; ht = t; }
+      const l = fistL.getWorldPosition(V()), r = fistR.getWorldPosition(V());
+      if (l.z > lr) { lr = l.z; lt = t; } if (r.z > rr) { rr = r.z; rt = t; }
+    }
+    const f = (x) => +x.toFixed(3);
+    report.clipMeta[c.name] = { dur: f(c.duration), head: [f(hp.x - h0.x), f(hp.y - h0.y), f(hp.z - h0.z)], headPeakT: f(ht),
+      reachL: f(lr - l0.z), reachLT: f(lt), reachR: f(rr - r0.z), reachRT: f(rt) };
+  }
   mixer.stopAllAction(); mixer.uncacheRoot(ch);
   allBones.forEach((b, i) => { b.position.copy(rest[i][0]); b.quaternion.copy(rest[i][1]); b.scale.copy(rest[i][2]); }); ch.updateMatrixWorld(true);
   const glb = await new GLTFExporter().parseAsync(ch, { binary: true, animations: anims, onlyVisible: false });
@@ -209,7 +235,7 @@ const res = await page.evaluate(async (clipNames) => {
   return { report, b64: btoa(s) };
 }, clips);
 await browser.close(); srv.close();
-console.log(`${res.report.bones} bones, ${res.report.morphs} morphs, ${res.report.clips.length} clips, bind error ${res.report.maxBindErr.toExponential(1)}`);
+console.log(`${res.report.bones} bones, ${res.report.keptMorphs} of ${res.report.morphs} morphs kept, ${res.report.clips.length} clips, bind error ${res.report.maxBindErr.toExponential(1)}`);
 console.log('meshes:', res.report.meshes.join(' | '));
 console.log(`source height ${res.report.srcHeight.toFixed(1)} cm -> 175 cm`);
 console.log('generated:', res.report.generated.join(', '));
@@ -319,6 +345,119 @@ const SRC = join(repo, 'assets/src/character/MikeAlger_Texture.jpeg');
     .setMetallicRoughnessTexture(doc.createTexture('Boxer_ORM').setImage(ormK).setMimeType('image/ktx2'))
     .setNormalTexture(doc.createTexture('Boxer_Normal').setImage(nrmK).setMimeType('image/ktx2')).setNormalScale(1);
   console.log(`roughness + detail normal maps ${N}x${N}: ${((ormK.length + nrmK.length) / 1e6).toFixed(2)} MB`);
+}
+// ---- gore data (assets/models/boxer_gore.bin): the blood flow map and the hit-point surface samples ----
+//  flow map (FLOW x FLOW RGBA8, glTF UV space): RG = the direction "down" runs in UV space (bind pose, ×0.5+0.5),
+//  B = how steep the surface is (1 vertical .. 0 level), A = 255 skin / 128 fabric / 0 no surface.
+//  samples: every 3rd vertex of both meshes in its dominant joint's local space (joint index, local position and
+//  normal, UV): the runtime finds the UV under a punch by the nearest sample of the struck bone.
+{
+  const FLOW = 512;
+  const flow = new Uint8Array(FLOW * FLOW * 4);
+  const root = doc.getRoot();
+  const skinOf = (mesh) => root.listNodes().find((n) => n.getMesh() === mesh).getSkin();
+  const joints = skinOf(root.listMeshes()[0]).listJoints();
+  const ibmAll = skinOf(root.listMeshes()[0]).getInverseBindMatrices().getArray();
+  const jointNames = joints.map((j) => j.getName());
+  const samples = [];
+  for (const mesh of root.listMeshes()) {
+    const isSkin = mesh.listPrimitives()[0].listTargets().length > 0; // the body (face morphs) vs the clothing
+    const skin = skinOf(mesh); const ibm = skin.getInverseBindMatrices().getArray(); const jmap = skin.listJoints().map((j) => jointNames.indexOf(j.getName()));
+    for (const pr of mesh.listPrimitives()) {
+      const P = pr.getAttribute('POSITION').getArray(), Nn = pr.getAttribute('NORMAL').getArray(), UV = pr.getAttribute('TEXCOORD_0').getArray();
+      const J = pr.getAttribute('JOINTS_0').getArray(), W = pr.getAttribute('WEIGHTS_0').getArray(), I = pr.getIndices().getArray();
+      for (let t = 0; t < I.length; t += 3) {
+        const a = I[t], b = I[t + 1], c = I[t + 2];
+        const e1 = [P[b * 3] - P[a * 3], P[b * 3 + 1] - P[a * 3 + 1], P[b * 3 + 2] - P[a * 3 + 2]], e2 = [P[c * 3] - P[a * 3], P[c * 3 + 1] - P[a * 3 + 1], P[c * 3 + 2] - P[a * 3 + 2]];
+        const d1 = [UV[b * 2] - UV[a * 2], UV[b * 2 + 1] - UV[a * 2 + 1]], d2 = [UV[c * 2] - UV[a * 2], UV[c * 2 + 1] - UV[a * 2 + 1]];
+        const det = d1[0] * d2[1] - d2[0] * d1[1]; if (Math.abs(det) < 1e-12) continue;
+        const T = [0, 1, 2].map((k) => (e1[k] * d2[1] - e2[k] * d1[1]) / det), Bv = [0, 1, 2].map((k) => (e2[k] * d1[0] - e1[k] * d2[0]) / det);
+        const n = [e1[1] * e2[2] - e1[2] * e2[1], e1[2] * e2[0] - e1[0] * e2[2], e1[0] * e2[1] - e1[1] * e2[0]]; const nl = Math.hypot(...n) || 1;
+        const gt = [-(n[1] / nl) * -(n[0] / nl), -1 + (n[1] / nl) * (n[1] / nl), -(n[1] / nl) * -(n[2] / nl)]; // gravity minus its normal part
+        const steep = Math.hypot(...gt);
+        const tt = T[0] * T[0] + T[1] * T[1] + T[2] * T[2], tb = T[0] * Bv[0] + T[1] * Bv[1] + T[2] * Bv[2], bb = Bv[0] * Bv[0] + Bv[1] * Bv[1] + Bv[2] * Bv[2];
+        const tg = T[0] * gt[0] + T[1] * gt[1] + T[2] * gt[2], bg = Bv[0] * gt[0] + Bv[1] * gt[1] + Bv[2] * gt[2], dd = tt * bb - tb * tb;
+        let du = 0, dv = 0; if (Math.abs(dd) > 1e-12 && steep > 1e-3) { du = (bb * tg - tb * bg) / dd; dv = (tt * bg - tb * tg) / dd; const l = Math.hypot(du, dv) || 1; du /= l; dv /= l; }
+        // rasterise the triangle in UV space (with a 1.5 texel margin to close seams)
+        const ux = [UV[a * 2] * FLOW, UV[b * 2] * FLOW, UV[c * 2] * FLOW], vy = [UV[a * 2 + 1] * FLOW, UV[b * 2 + 1] * FLOW, UV[c * 2 + 1] * FLOW];
+        const x0 = Math.max(0, Math.floor(Math.min(...ux) - 1.5)), x1 = Math.min(FLOW - 1, Math.ceil(Math.max(...ux) + 1.5));
+        const y0 = Math.max(0, Math.floor(Math.min(...vy) - 1.5)), y1 = Math.min(FLOW - 1, Math.ceil(Math.max(...vy) + 1.5));
+        const area = (ux[1] - ux[0]) * (vy[2] - vy[0]) - (ux[2] - ux[0]) * (vy[1] - vy[0]); if (Math.abs(area) < 1e-9) continue;
+        for (let y = y0; y <= y1; y++) for (let x = x0; x <= x1; x++) {
+          const px = x + 0.5, py = y + 0.5;
+          const w0 = ((ux[1] - px) * (vy[2] - py) - (ux[2] - px) * (vy[1] - py)) / area, w1 = ((ux[2] - px) * (vy[0] - py) - (ux[0] - px) * (vy[2] - py)) / area, w2 = 1 - w0 - w1;
+          const inside = w0 >= 0 && w1 >= 0 && w2 >= 0; const o = (y * FLOW + x) * 4;
+          if (!inside) { const m = Math.min(w0, w1, w2) * Math.sqrt(Math.abs(area)); if (m < -1.5 || flow[o + 3]) continue; } // margin texels only fill empty ones
+          flow[o] = Math.round((du * 0.5 + 0.5) * 255); flow[o + 1] = Math.round((dv * 0.5 + 0.5) * 255); flow[o + 2] = Math.round(steep * 255); flow[o + 3] = isSkin ? 255 : 128;
+        }
+      }
+      for (let v = 0; v < P.length / 3; v += 3) {
+        let bj = 0, bw = -1; for (let k = 0; k < 4; k++) if (W[v * 4 + k] > bw) { bw = W[v * 4 + k]; bj = J[v * 4 + k]; }
+        const M = ibm.subarray(bj * 16, bj * 16 + 16), x = P[v * 3], y = P[v * 3 + 1], z = P[v * 3 + 2], nx = Nn[v * 3], ny = Nn[v * 3 + 1], nz = Nn[v * 3 + 2];
+        const lx = M[0] * x + M[4] * y + M[8] * z + M[12], ly = M[1] * x + M[5] * y + M[9] * z + M[13], lz = M[2] * x + M[6] * y + M[10] * z + M[14];
+        let ox = M[0] * nx + M[4] * ny + M[8] * nz, oy = M[1] * nx + M[5] * ny + M[9] * nz, oz = M[2] * nx + M[6] * ny + M[10] * nz; const ol = Math.hypot(ox, oy, oz) || 1;
+        samples.push([jmap[bj], lx, ly, lz, ox / ol, oy / ol, oz / ol, UV[v * 2], UV[v * 2 + 1], isSkin ? 1 : 0]);
+      }
+    }
+  }
+  samples.sort((p, q) => p[0] - q[0]); // grouped by joint (the runtime scans one joint's range)
+  const ns = samples.length, sBuf = new Float32Array(ns * 8), sJ = new Uint16Array(ns), sSkin = new Uint8Array(ns);
+  samples.forEach((sm, i) => { sJ[i] = sm[0]; sBuf.set(sm.slice(1, 9), i * 8); sSkin[i] = sm[9]; });
+  const range = jointNames.map(() => [0, 0]); for (let i = 0; i < ns; i++) { const r = range[sJ[i]]; if (r[1] === 0) r[0] = i; r[1] = i + 1; }
+  // hitboxes fitted to this body: per region a capsule (or, for the torso's flat cross-section, two side by side) in
+  // the joint's local frame, sized from the surface samples so the surface, not the air around it, is what a glove meets
+  const jn = (n) => jointNames.indexOf('mixamorig' + n);
+  const worldBind = (j) => { const M = ibmAll.subarray(j * 16, j * 16 + 16); return mat4Invert(Array.from(M)); };
+  const toLocal = (j, p) => { const M = ibmAll.subarray(j * 16, j * 16 + 16); return [M[0] * p[0] + M[4] * p[1] + M[8] * p[2] + M[12], M[1] * p[0] + M[5] * p[1] + M[9] * p[2] + M[13], M[2] * p[0] + M[6] * p[1] + M[10] * p[2] + M[14]]; };
+  const originOf = (j) => { const W = worldBind(j); return [W[12], W[13], W[14]]; };
+  const pct = (arr, q) => { const a = arr.slice().sort((x, y) => x - y); return a[Math.min(a.length - 1, Math.floor(q * a.length))] || 0; };
+  const REG = [['head', 'Head', 'HeadTop_End', 0.9, 1], ['neck', 'Neck', 'Head', 0.7, 0], ['chest', 'Spine2', 'Neck', 0.9, 1], ['abdomen', 'Spine1', 'Spine2', 0.9, 1],
+    ['belly', 'Spine', 'Spine1', 0.9, 1], ['pelvis', 'Hips', 'Spine', 0.85, 1],
+    ['upperarm_l', 'LeftArm', 'LeftForeArm', 0.85, 0], ['forearm_l', 'LeftForeArm', 'LeftHand', 0.85, 0], ['fist_l', 'LeftHand', 'LeftHandMiddle2', 0.9, 0],
+    ['upperarm_r', 'RightArm', 'RightForeArm', 0.85, 0], ['forearm_r', 'RightForeArm', 'RightHand', 0.85, 0], ['fist_r', 'RightHand', 'RightHandMiddle2', 0.9, 0],
+    ['thigh_l', 'LeftUpLeg', 'LeftLeg', 0.85, 0], ['shin_l', 'LeftLeg', 'LeftFoot', 0.85, 0], ['thigh_r', 'RightUpLeg', 'RightLeg', 0.85, 0], ['shin_r', 'RightLeg', 'RightFoot', 0.85, 0]];
+  const capsules = [];
+  for (const [name, jA, jB, q, twin] of REG) {
+    const j = jn(jA), k = jn(jB); if (j < 0 || k < 0) throw new Error('hitbox joints ' + jA + '/' + jB);
+    const b = toLocal(j, originOf(k)); const L = Math.hypot(...b); const ax = b.map((x) => x / L);
+    // this joint's samples (fists: the fingers' too, in the hand's frame)
+    const pts = [];
+    const take = (jj) => { const [s0, s1] = range[jj]; for (let i = s0; i < s1; i++) { const lp = [sBuf[i * 8], sBuf[i * 8 + 1], sBuf[i * 8 + 2]]; pts.push(jj === j ? lp : toLocal(j, mulPoint(worldBind(jj), lp))); } };
+    take(j); if (name.startsWith('fist')) jointNames.forEach((nm, jj) => { if (nm.startsWith('mixamorig' + jA) && jj !== j) take(jj); });
+    if (pts.length < 8) throw new Error('too few samples for ' + name);
+    // along-axis extent, and the cross-section in the joint's frame (perpendicular to the axis)
+    const along = pts.map((p) => p[0] * ax[0] + p[1] * ax[1] + p[2] * ax[2]);
+    const t0 = Math.min(0, pct(along, 0.03)), t1 = Math.max(L * 0.6, pct(along, 0.97));
+    const perp = pts.map((p, i) => [p[0] - ax[0] * along[i], p[1] - ax[1] * along[i], p[2] - ax[2] * along[i]]);
+    if (!twin) {
+      const r = pct(perp.map((v) => Math.hypot(...v)), q);
+      capsules.push({ name, joint: j, a: ax.map((x) => +(x * (t0 + r * 0.5)).toFixed(2)), b: ax.map((x) => +(x * (t1 - r * 0.5)).toFixed(2)), r: +r.toFixed(2) });
+    } else {
+      // the torso: wide side to side, shallow front to back -> two capsules side by side, radius = half the depth
+      const side = [1, 0, 0].map((x, i) => x - ax[i] * ax[0]); const sl = Math.hypot(...side); const sd = side.map((x) => x / sl);
+      const fwd = [ax[1] * sd[2] - ax[2] * sd[1], ax[2] * sd[0] - ax[0] * sd[2], ax[0] * sd[1] - ax[1] * sd[0]];
+      const xs = perp.map((v) => v[0] * sd[0] + v[1] * sd[1] + v[2] * sd[2]), zs = perp.map((v) => v[0] * fwd[0] + v[1] * fwd[1] + v[2] * fwd[2]);
+      // split along the longer cross axis (torso: side to side; head: front to back), radius = half the shorter one
+      // extents of the surface (2nd-98th percentile: the outline, robust to stray samples), not of the sample cloud's bulk
+      const E = 0.98, xw = (pct(xs, E) - pct(xs, 1 - E)) / 2 * q / 0.9, zw = (pct(zs, E) - pct(zs, 1 - E)) / 2 * q / 0.9, xc = (pct(xs, E) + pct(xs, 1 - E)) / 2, zc = (pct(zs, E) + pct(zs, 1 - E)) / 2;
+      const r = Math.min(xw, zw), half = Math.max(0, Math.max(xw, zw) - r), alongX = xw >= zw;
+      for (const sgn of [-1, 1]) {
+        const off = sd.map((x, i) => x * (xc + (alongX ? sgn * half : 0)) + fwd[i] * (zc + (alongX ? 0 : sgn * half)));
+        capsules.push({ name: name + (sgn < 0 ? '_a' : '_b'), joint: j, a: ax.map((x, i) => +(x * t0 + off[i]).toFixed(2)), b: ax.map((x, i) => +(x * t1 + off[i]).toFixed(2)), r: +r.toFixed(2) });
+      }
+    }
+  }
+  const hj = jn('Head');
+  const eyes = ['LeftEye', 'RightEye'].map((e) => toLocal(hj, originOf(jn(e))).map((x) => +x.toFixed(2)));
+  console.log('hitboxes:', capsules.map((c) => `${c.name} r${c.r}`).join(', '));
+  const head = JSON.stringify({ version: 1, flowSize: FLOW, samples: ns, joints: jointNames, ranges: range, capsules, eyes, clips: res.report.clipMeta,
+    units: 'joint-local (bind) centimetres, before the root scale' });
+  const hb = Buffer.from(head + ' '.repeat((4 - (head.length + 4) % 4) % 4));
+  const out = Buffer.concat([Buffer.from(new Uint32Array([hb.length]).buffer), hb, Buffer.from(flow.buffer), Buffer.from(sBuf.buffer), Buffer.from(sJ.buffer), Buffer.from(sSkin.buffer)]);
+  writeFileSync(join(repo, 'assets/models/boxer_gore.bin'), out);
+  let cov = 0; for (let i = 3; i < flow.length; i += 4) if (flow[i]) cov++;
+  console.log(`gore data: flow ${FLOW}² (${(100 * cov / (FLOW * FLOW)).toFixed(0)}% covered), ${ns} surface samples, ${(out.length / 1e6).toFixed(2)} MB`);
+  await sharp(Buffer.from(flow), { raw: { width: FLOW, height: FLOW, channels: 4 } }).removeAlpha().png().toFile(join(here, '.cache', 'flow-preview.png'));
 }
 // texture: full 2048 source in UASTC (sharpest Quest-compressible format) for the face and front.
 const { data, info } = await sharp(readFileSync(SRC)).ensureAlpha().raw().toBuffer({ resolveWithObject: true });
