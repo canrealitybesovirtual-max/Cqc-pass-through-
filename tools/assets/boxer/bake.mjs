@@ -50,6 +50,7 @@ const res = await page.evaluate(async (clipNames) => {
   const { mergeGeometries, mergeVertices } = await import('three/addons/utils/BufferGeometryUtils.js');
   const report = { meshes: [], maxBindErr: 0 };
   const parts = { body: null, clothes: [] };
+  const bindInv = new Map();
   const mats = new Set();
   for (const m of skinned) {
     [].concat(m.material).forEach((x) => mats.add(x.name + ':' + (x.map ? x.map.name || 'map' : '-') + (x.transparent ? ':T' : '')));
@@ -60,19 +61,19 @@ const res = await page.evaluate(async (clipNames) => {
     { const uv = g.attributes.uv; for (let i = 0; i < uv.count; i++) uv.setY(i, 1 - uv.getY(i)); } // FBX UV origin bottom-left -> glTF top-left
     const isBody = Object.keys(g.morphAttributes).length > 0;
     if (isBody) {
-      const e = m.matrixWorld.elements; const idErr = e.reduce((s, x, i) => s + Math.abs(x - (i % 5 === 0 ? 1 : 0)), 0);
+      const e = m.bindMatrix.elements; const idErr = e.reduce((s, x, i) => s + Math.abs(x - (i % 5 === 0 ? 1 : 0)), 0);
       if (idErr > 1e-4) throw new Error('body is not at identity; morph deltas would need transforming');
     } else { g.morphAttributes = {}; }
-    g.applyMatrix4(m.matrixWorld);
+    g.applyMatrix4(m.bindMatrix); // bind-pose world space (the file's current pose is not its bind pose for every bone)
     const si = g.attributes.skinIndex;
     for (let i = 0; i < si.count; i++) for (let k = 0; k < 4; k++) si.setComponent(i, k, uIdx.get(canon(m.skeleton.bones[si.getComponent(i, k)])));
-    // bind check: the file must be in its bind pose for inverse(bone world) to equal the stored bind
-    m.skeleton.bones.forEach((bn, i) => { const t = new THREE.Matrix4().multiplyMatrices(canon(bn).matrixWorld, m.skeleton.boneInverses[i]).multiply(m.bindMatrix); const tw = m.matrixWorld.elements; report.maxBindErr = Math.max(report.maxBindErr, t.elements.reduce((s, x, j) => s + Math.abs(x - tw[j]), 0)); });
+    m.skeleton.bones.forEach((bn, i) => { const c = canon(bn), inv = m.skeleton.boneInverses[i];
+      if (!bindInv.has(c)) bindInv.set(c, inv.clone()); else report.maxBindErr = Math.max(report.maxBindErr, bindInv.get(c).elements.reduce((s2, x, j) => s2 + Math.abs(x - inv.elements[j]), 0)); });
     report.meshes.push(m.name + ' ' + g.attributes.position.count / 3 + ' tris' + (isBody ? ' +' + g.morphAttributes.position.length + ' morphs' : ''));
     if (isBody) parts.body = g; else parts.clothes.push(g);
   }
   report.mats = [...mats];
-  const inv = U.map((b) => b.matrixWorld.clone().invert());
+  const inv = U.map((b) => bindInv.get(b) || b.matrixWorld.clone().invert());
   const skel = new THREE.Skeleton(U, inv);
   const mat = new THREE.MeshStandardMaterial({ name: 'Boxer', roughness: 0.8 });
   const ph = new THREE.DataTexture(new Uint8Array([255, 255, 255, 255]), 1, 1); ph.needsUpdate = true; mat.map = ph; // UVs are exported only with a map; replaced by the KTX2 in Node
