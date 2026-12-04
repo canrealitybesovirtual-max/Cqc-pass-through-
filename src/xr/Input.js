@@ -9,6 +9,14 @@
  *
  * xr-standard mapping (Quest Touch): buttons 0 trigger, 1 squeeze, 3 stick
  * click, 4 A/X, 5 B/Y; axes 2/3 = stick x/y.
+ *
+ * The fist (b0.5): `fist` is the boxing glove's pose, the same frame for a
+ * controller and a tracked hand: origin the fist's centre, -Z the knuckles'
+ * direction (the punching face), +Y the back of the hand. A controller: the
+ * grip's position (the fist's centroid) with the target ray's rotation (a
+ * fist punching forward points the controller forward). A tracked hand
+ * (`hand-tracking`, no controller held): from the wrist, middle knuckle and
+ * index / pinky metacarpal joints (`fillPoses`, one call, no allocation).
  */
 
 /**
@@ -27,6 +35,9 @@ export const TRIGGER_RESET = 0.4;
 export const SQUEEZE_GRAB = 0.55;
 export const SQUEEZE_RELEASE = 0.35;
 
+/** Hand joints read for the fist (WebXR Hand Input names). */
+export const JOINTS = Object.freeze(['wrist', 'middle-finger-phalanx-proximal', 'index-finger-metacarpal', 'pinky-finger-metacarpal']);
+
 /** @returns {HandState} */
 function hand() {
   return {
@@ -37,6 +48,8 @@ function hand() {
     aDown: false, aUp: false, bDown: false, bUp: false, stickDown: false,
     triggerHeld: false, squeezeHeld: false, aHeldS: 0, bHeldS: 0,
     _a: false, _b: false, _stick: false,
+    hasFist: false, fist: new Float32Array(16), /** 'controller' | 'hand' | '' */ fistFrom: '',
+    /** @type {any} */ _hand: null, /** @type {any[]|null} */ _spaces: null, _jp: new Float32Array(JOINTS.length * 16),
   };
 }
 
@@ -57,16 +70,20 @@ export class Input {
   update(session, frame, space, dt = 0) {
     const L = this.left, R = this.right;
     L.present = R.present = false;
-    L.hasGrip = R.hasGrip = L.hasRay = R.hasRay = false;
+    L.hasGrip = R.hasGrip = L.hasRay = R.hasRay = L.hasFist = R.hasFist = false;
+    L.fistFrom = R.fistFrom = '';
     this.hands = 0;
     const srcs = session.inputSources;
     for (let i = 0; i < srcs.length; i++) {
       const s = srcs[i];
-      if (s.hand) this.hands++;
-      const gp = s.gamepad;
-      if (!gp || s.hand) continue;
       const h = s.handedness === 'left' ? L : s.handedness === 'right' ? R : null;
-      if (!h) continue;
+      if (s.hand) {
+        this.hands++;
+        if (h && frame && space && !h.hasFist) handFist(h, s.hand, frame, space, h === L);
+        continue;
+      }
+      const gp = s.gamepad;
+      if (!gp || !h) continue;
       const b = gp.buttons, ax = gp.axes;
       h.present = true;
       h.source = s;
@@ -84,6 +101,11 @@ export class Input {
         }
         const r = frame.getPose(s.targetRaySpace, space);
         if (r) { h.ray.set(r.transform.matrix); h.hasRay = true; }
+        if (h.hasGrip) { // the glove: grip position, ray rotation (grip rotation without a ray)
+          h.fist.set(h.hasRay ? h.ray : h.grip);
+          h.fist[12] = h.grip[12]; h.fist[13] = h.grip[13]; h.fist[14] = h.grip[14];
+          h.hasFist = true; h.fistFrom = 'controller';
+        }
       }
     }
     edges(L, dt);
@@ -115,3 +137,49 @@ function edges(h, dt) {
   h._b = h.b;
   h._stick = h.stick;
 }
+
+/**
+ * A tracked hand's fist pose into h.fist (see the header). The joint spaces are looked up once per XRHand.
+ * @param {HandState} h @param {any} hand XRHand @param {any} frame XRFrame @param {any} space @param {boolean} left
+ */
+export function handFist(h, hand, frame, space, left) {
+  if (h._hand !== hand) { h._hand = hand; h._spaces = JOINTS.map((n) => hand.get(n)); }
+  const S = /** @type {any[]} */ (h._spaces), J = h._jp;
+  for (let k = 0; k < S.length; k++) if (!S[k]) return;
+  let ok = false;
+  if (typeof frame.fillPoses === 'function') { try { ok = frame.fillPoses(S, space, J); } catch { ok = false; } }
+  else {
+    ok = true;
+    for (let k = 0; k < S.length && ok; k++) { const p = frame.getJointPose(S[k], space); if (p) J.set(p.transform.matrix, k * 16); else ok = false; }
+  }
+  if (!ok) return;
+  fistFromJoints(J, left, h.fist);
+  h.hasFist = true; h.fistFrom = 'hand';
+}
+
+/**
+ * The fist frame from joint matrices (JOINTS order, 16 floats each, column-major; only translations are used).
+ * Pure; exported for tests.
+ * @param {ArrayLike<number>} J @param {boolean} left @param {Float32Array} out
+ */
+export function fistFromJoints(J, left, out) {
+  const wx = J[12], wy = J[13], wz = J[14], mx = J[28], my = J[29], mz = J[30];
+  // forward: wrist → middle knuckle; across: pinky → index (the thumb side)
+  let fx = mx - wx, fy = my - wy, fz = mz - wz;
+  const fl = Math.hypot(fx, fy, fz) || 1; fx /= fl; fy /= fl; fz /= fl;
+  let lx = J[44] - J[60], ly = J[45] - J[61], lz = J[46] - J[62];
+  // back of the hand: f × l (right hand), l × f (left)
+  let ux = fy * lz - fz * ly, uy = fz * lx - fx * lz, uz = fx * ly - fy * lx;
+  if (left) { ux = -ux; uy = -uy; uz = -uz; }
+  const ul = Math.hypot(ux, uy, uz) || 1; ux /= ul; uy /= ul; uz /= ul;
+  // Z = -forward, Y = up, X = Y × Z
+  const zx = -fx, zy = -fy, zz = -fz;
+  const xx = uy * zz - uz * zy, xy = uz * zx - ux * zz, xz = ux * zy - uy * zx;
+  out[0] = xx; out[1] = xy; out[2] = xz; out[3] = 0;
+  out[4] = ux; out[5] = uy; out[6] = uz; out[7] = 0;
+  out[8] = zx; out[9] = zy; out[10] = zz; out[11] = 0;
+  // the fist's centre: 60% of the way from the wrist to the middle knuckle, 1.5 cm toward the palm
+  out[12] = wx + (mx - wx) * 0.6 - ux * 0.015; out[13] = wy + (my - wy) * 0.6 - uy * 0.015; out[14] = wz + (mz - wz) * 0.6 - uz * 0.015; out[15] = 1;
+  return out;
+}
+

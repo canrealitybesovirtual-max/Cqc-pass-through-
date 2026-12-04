@@ -111,3 +111,36 @@ test('SoundSynth: every variant is finite, audible, unclipped and the same every
     });
   }
 });
+
+import { Input, fistFromJoints, JOINTS } from '../../src/xr/Input.js';
+
+test('Input: a controller\'s fist is the grip position with the ray\'s rotation', () => {
+  const grip = Float32Array.from([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0.2, 1.1, -0.3, 1]);
+  const ray = Float32Array.from([1, 0, 0, 0, 0, 0, -1, 0, 0, 1, 0, 0, 0.25, 1.15, -0.4, 1]);
+  const src = { handedness: 'right', gamepad: { buttons: [], axes: [] }, gripSpace: 'g', targetRaySpace: 'r' };
+  const frame = { getPose: (sp) => ({ transform: { matrix: sp === 'g' ? grip : ray } }) };
+  const I = new Input();
+  I.update(/** @type {any} */ ({ inputSources: [src] }), /** @type {any} */ (frame), /** @type {any} */ ({}), DT);
+  assert.ok(I.right.hasFist && I.right.fistFrom === 'controller');
+  assert.deepEqual([...I.right.fist.subarray(0, 12)], [...ray.subarray(0, 12)]);
+  assert.deepEqual([...I.right.fist.subarray(12, 15)].map((x) => +x.toFixed(4)), [0.2, 1.1, -0.3]);
+});
+
+test('Input: a tracked hand makes a fist frame (knuckles forward, back of the hand up), both hands', () => {
+  // palm down, fingers toward -Z (forward); the thumb side is -X for the right hand, +X for the left
+  const pose = (x, y, z) => ({ transform: { matrix: Float32Array.from([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, x, y, z, 1]) } });
+  for (const left of [false, true]) {
+    const s = left ? -1 : 1, P = { wrist: pose(0, 1, 0), 'middle-finger-phalanx-proximal': pose(0, 1, -0.09), 'index-finger-metacarpal': pose(-0.025 * s, 1, -0.03), 'pinky-finger-metacarpal': pose(0.03 * s, 1, -0.03) };
+    const hand = { get: (n) => n };
+    const frame = { getJointPose: (n) => P[n] };
+    const I = new Input();
+    I.update(/** @type {any} */ ({ inputSources: [{ handedness: left ? 'left' : 'right', hand, gamepad: null }] }), /** @type {any} */ (frame), /** @type {any} */ ({}), DT);
+    const h = left ? I.left : I.right, f = h.fist;
+    assert.ok(h.hasFist && h.fistFrom === 'hand' && I.hands === 1);
+    assert.ok(f[10] > 0.99, 'Z = back toward the wrist (knuckles at -Z)');
+    assert.ok(f[5] > 0.99, `Y = back of the hand, up (${left ? 'left' : 'right'})`);
+    assert.ok(Math.abs(f[14] + 0.054) < 1e-6 && Math.abs(f[13] - 0.985) < 1e-6, 'centre in the fist, palm side');
+  }
+  assert.equal(JOINTS.length, 4);
+  assert.ok(fistFromJoints);
+});

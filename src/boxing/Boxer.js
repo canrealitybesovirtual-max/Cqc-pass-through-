@@ -280,8 +280,8 @@ export class Boxer {
     const c = Math.cos(this.yaw), sn = Math.sin(this.yaw);
     // your gloves (tracked before he decides: he reads them)
     if (input) {
-      this.strike.gloves[0].track(input.left.hasGrip ? input.left.grip : null, dt);
-      this.strike.gloves[1].track(input.right.hasGrip ? input.right.grip : null, dt);
+      this.strike.gloves[0].track(input.left.hasFist ? input.left.fist : null, dt);
+      this.strike.gloves[1].track(input.right.hasFist ? input.right.fist : null, dt);
     }
     // ── what he perceives, and what he does ──
     if (player.valid) {

@@ -2,6 +2,18 @@
 
 Each item moves through four statuses: **planned → implemented → desktop-tested → device-verified**. Anything that depends on a LIKELY or UNRELIABLE browser API is not done until it is device-verified on the Quest 3. Phases are defined in [PLAN.md](PLAN.md) §12.
 
+## b0.5: your gloves, and bare-hand tracking
+
+| Item | Status | Notes |
+|---|---|---|
+| Boxing gloves drawn on your fists (16 oz red leather, white band, thumb; built in code), so your fists show in front of him instead of vanishing behind his body; the punching face sits on the hit sphere | desktop-tested | e2e (at the grip on both hands) + headless render |
+| Controllers: glove at the grip with the pointing ray's rotation (knuckles forward when you punch) | desktop-tested | Node; the angle needs a headset check |
+| Hand tracking: put the controllers down and punch with bare hands; the glove pose comes from the wrist, middle knuckle and index/pinky joints (one `fillPoses` call). Hold-A-to-move needs a controller | implemented | Node with fake joints; IWER has no hands, so headset only |
+
+### Ask in the headset (keep it short)
+- Are both gloves on your fists, pointing the way your knuckles point?
+- Put the controllers down: do the gloves follow your bare hands, and do punches land?
+
 ## b0.4: he fights back (sound, physical flinch, real defence, pressure, walls, shoulders)
 
 | Item | Status | Notes |

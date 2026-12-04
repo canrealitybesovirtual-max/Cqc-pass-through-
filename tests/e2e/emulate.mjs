@@ -345,8 +345,8 @@ try {
   report.space = g0.space;
   ok('play: systems in the contract order (input, world, player, boxing, audio, ui, render)', g0.loop.join(',') === 'input,world,player,boxing,audio,ui'
     && g0.systems.join(',') === 'input,world,player,boxing,audio,ui,render', g0.systems.join(' → '));
-  ok('play (b0.2): once the house is ready only the boxer is in the view (no card, no tint, no HUD; the depth-only occluders; his blood drops and splats, none yet)', !g0.card && !g0.tint
-    && g0.visible.every((n) => n === 'bloodDrops' || n === 'bloodSplats') && g0.boxer && g0.boxer.visible && g0.boxer.dist > 0.6 && g0.boxer.dist < 1.5, JSON.stringify([g0.visible, g0.boxer]));
+  ok('play (b0.2): once the house is ready only the boxer is in the view (no card, no tint, no HUD; the depth-only occluders; his blood drops and splats, none yet; your gloves)', !g0.card && !g0.tint
+    && g0.visible.every((n) => n === 'bloodDrops' || n === 'bloodSplats' || n === 'glove') && g0.boxer && g0.boxer.visible && g0.boxer.dist > 0.6 && g0.boxer.dist < 1.5, JSON.stringify([g0.visible, g0.boxer]));
   // the build ran in the world worker; the main thread only copied, committed and uploaded in slices
   const wb = g0.play.world.async, wr = g0.play.world.report;
   ok('play: the world was built in the worker (global mesh, BVH, statics); the main thread\'s world step stayed short during the build',
@@ -473,6 +473,13 @@ try {
     fight.attacks >= 2 && fight.hits + fight.blocked >= 1 && (fight.hits === 0 || fight.flash > 0) && fight.plays > 3 && fight.missing === 0
     && fight.banks.every((n) => n >= 2) && fight.minSep >= 0.4, JSON.stringify(fight));
   report.fight = fight;
+  // b0.5: your gloves are drawn on your fists (the controller's grip), where the hit test puts them
+  const gl = await page.evaluate(() => {
+    const k = window.__app.play, I = k.ctx.input;
+    return [0, 1].map((h) => { const m = k.gloves.meshes[h], s = h ? I.right : I.left, e = m.matrixWorld.elements;
+      return { visible: m.visible, from: s.fistFrom, d: +Math.hypot(e[12] - s.grip[12], e[13] - s.grip[13], e[14] - s.grip[14]).toFixed(4) }; });
+  });
+  ok('boxing: your gloves are drawn on both fists (controllers: at the grip)', gl.every((g) => g.visible && g.from === 'controller' && g.d < 1e-3), JSON.stringify(gl));
 
   // ---- Roam: a reference-space reset with a transform once the house is ready: the world moved and rebuilt in the
   // worker, one warm draw, ready again; then the inverse reset puts it back
