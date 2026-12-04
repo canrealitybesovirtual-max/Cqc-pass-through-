@@ -12,7 +12,7 @@ import { HitRays } from '../learn/HitRays.js';
 import { applyScan } from '../learn/overlay.js';
 import { DepthTap } from '../xr/DepthTap.js';
 import { ScanTint } from '../ui/ScanTint.js';
-import { Boxer } from '../boxing/Boxer.js';
+import { Boxer, RING_R } from '../boxing/Boxer.js';
 import { parseGoreData } from '../boxing/GoreData.js';
 
 /**
@@ -67,6 +67,8 @@ export const WARM_PARTS = 4;
 
 /** Exit: hold Y (left B) this long (s). */
 export const EXIT_HOLD_S = 2;
+/** Hold A this long to move the boxer's ring to in front of the player. */
+export const MOVE_HOLD_S = 1;
 export const EXIT_LINE = 'Exit: hold Y for 2 s';
 const CAPTURE_LINES = Object.freeze(['Get ready', 'Reading your room…', EXIT_LINE]);
 /** The walkthrough scan's card (shown briefly; then nothing in the view but the floor tint). */
@@ -173,6 +175,8 @@ export class PlayKit {
       try { this.boxer = new Boxer({ renderer, scene, model: bm, gore: parseGoreData(bd) }); this.boxer.warmUp(); } catch (e) { this.boxer = null; this.boxerError = String(e); }
     } else this.boxerError = 'boxer assets not loaded';
     this.boxerPlaced = false;
+    this.boxerKeep = false;
+    this.aHeldS = 0;
     /** 'explicit' (the page's Scan house), 'auto' (scan when nothing is learned here yet), 'off'. */
     this.scanMode = 'auto';
     this.scanWanted = false;
@@ -796,6 +800,7 @@ export class PlayKit {
     this.realignHasM = false;
     this._rq.started = false;
     this.learner.setFrame(this.world.snapshot); // the house frame follows the session's new coordinates
+    if (this.boxerPlaced) { this.boxerPlaced = false; this.boxerKeep = true; } // his ring, again in front of the player
     if (this.perf) this.perf.mark('realigned');
     this.step = STEP.PLAY;
   }
@@ -821,13 +826,21 @@ export class PlayKit {
   boxingUpdate(dt, t) {
     const B = this.boxer, P = this.player;
     if (!B || this.step !== STEP.PLAY || this.scanS.on || !P.valid) return;
-    if (!this.boxerPlaced) { this.placeBoxer(); if (!this.boxerPlaced) return; }
+    // hold A (right) 1 s: his ring moves to in front of the player (he keeps his damage)
+    const Rh = this.ctx.input ? this.ctx.input.right : null;
+    if (!(Rh && Rh.a)) this.aHeldS = 0;
+    else if (this.aHeldS >= 0 && (this.aHeldS += dt) >= MOVE_HOLD_S) {
+      this.aHeldS = -1; // once per hold
+      if (this.boxerPlaced) { this.boxerPlaced = false; this.boxerKeep = true; }
+    }
+    if (!this.boxerPlaced) { this.placeBoxer(this.boxerKeep); this.boxerKeep = false; if (!this.boxerPlaced) return; }
     B.update(dt, t / 1000, this.ctx.input, P, this.world);
   }
 
-  /** @private 1.2 m in front of the player (or the clearest nearby direction), on the floor, facing them */
-  placeBoxer() {
+  /** @private 1.2 m in front of the player (or the clearest nearby direction), his ring clear of the room, facing them */
+  placeBoxer(keep = false) {
     const B = /** @type {Boxer} */ (this.boxer), P = this.player, W = this.world;
+    for (let pass = 0; pass < 2; pass++) { const last = pass === 1; // second pass: a clear line is enough
     const hx = P.head.x, hz = P.head.z, f = Math.atan2(P.flatForward.x, P.flatForward.z);
     for (const d of [1.2, 1.0, 0.85]) {
       for (const a of [0, 0.5, -0.5, 1, -1, 1.6, -1.6]) {
@@ -835,12 +848,20 @@ export class PlayKit {
         // a clear line at chest and knee height to the spot and 35 cm past it (his body and his step back)
         const xb = hx + Math.sin(f + a) * (d + 0.35), zb = hz + Math.cos(f + a) * (d + 0.35);
         if (W.built && !(W.segmentClear(hx, P.floorY + 1.3, hz, xb, P.floorY + 1.3, zb) && W.segmentClear(hx, P.floorY + 0.5, hz, xb, P.floorY + 0.5, zb))) continue;
-        const fy = W.built ? W.floorY(x, z) : P.floorY;
-        B.place(x, Number.isFinite(fy) ? fy : P.floorY, z, Math.atan2(hx - x, hz - z));
+        // his whole ring (and his reach past it) clear at knee and chest height, on one floor
+        let clear = true;
+        const fy = W.built ? W.floorY(x, z) : P.floorY, y0 = Number.isFinite(fy) ? fy : P.floorY;
+        for (let k = 0; k < 8 && clear && W.built; k++) {
+          const ex = x + Math.sin(k * Math.PI / 4) * (RING_R + 0.3), ez = z + Math.cos(k * Math.PI / 4) * (RING_R + 0.3), fe = W.floorY(ex, ez);
+          clear = W.segmentClear(x, y0 + 0.5, z, ex, y0 + 0.5, ez) && W.segmentClear(x, y0 + 1.3, z, ex, y0 + 1.3, ez) && (!Number.isFinite(fe) || Math.abs(fe - y0) < 0.08);
+        }
+        if (!clear && !last) continue;
+        B.place(x, y0, z, Math.atan2(hx - x, hz - z), keep);
         this.boxerPlaced = true;
-        if (this.rec && this.rec.play) this.rec.play.boxerAt = { x: r3(x), z: r3(z), d, a };
+        if (this.rec && this.rec.play) this.rec.play.boxerAt = { x: r3(x), z: r3(z), d, a, ring: !last };
         return;
       }
+    }
     }
   }
 

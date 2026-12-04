@@ -130,6 +130,9 @@ export class HomePage {
         if (this.onEnter) this.onEnter(mode);
       });
     }
+    // b0.3: the page is one button (Scan house: the scan, then the boxer); the rest only with ?dev (or the emulator)
+    const q = new URLSearchParams(location.search);
+    if (!q.has('dev') && !q.has('emulate')) for (const el of document.querySelectorAll('.dev')) /** @type {HTMLElement} */ (el).hidden = true;
     // v0.5: the walkthrough scan, then the house (learned and kept on this device)
     const scan = document.getElementById('bScan');
     if (scan) scan.addEventListener('click', () => {

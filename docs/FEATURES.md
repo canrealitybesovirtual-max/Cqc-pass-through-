@@ -2,6 +2,14 @@
 
 Each item moves through four statuses: **planned → implemented → desktop-tested → device-verified**. Anything that depends on a LIKELY or UNRELIABLE browser API is not done until it is device-verified on the Quest 3. Phases are defined in [PLAN.md](PLAN.md) §12.
 
+## b0.3: one button, and the boxer's fixed ring
+
+| Item | Status | Notes |
+|---|---|---|
+| The page shows one button, **Scan house** (scan, then the boxer); Enter MR and the probes only with `?dev` | desktop-tested | e2e |
+| His ring: placed ~1 m in front of you on the clearest spot whose 0.5 m ring (plus 0.3 m reach) is clear of walls and furniture at knee and chest height, on one floor. He never leaves it and stays on its floor height; he steps only where the ring has room; he doesn't follow you around the house | desktop-tested | e2e: still in the ring after blows and knock-backs |
+| Hold **A** 1 s: his ring moves to in front of you (damage, blood and state kept); a reference-space reset re-places it the same way | desktop-tested | e2e |
+
 ## b0.2: the boxer, exact hitboxes, hit reactions, blood and bruising
 
 A 1.75 m boxer (`assets/models/boxer.glb`, baked by `tools/assets/boxer/bake.mjs`) stands 0.85–1.2 m in front of you in the scanned room, turns to face you and steps in or back to keep range. You hit him with the controllers (no gloves model yet). His attacks come next build. Desktop: `npm test` (300) and the e2e (107 checks) pass. **Not run on the Quest yet.**

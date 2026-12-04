@@ -23,6 +23,8 @@ import { Gore } from './Gore.js';
 
 /** Distance he keeps from the player's head (horizontal, m): steps in past FAR, back inside NEAR. */
 const NEAR = 0.75, FAR = 1.55;
+/** His ring: he moves (footwork, knock-backs) only within this radius (m) of the spot he was placed on, on its floor. */
+export const RING_R = 0.5;
 /** Turn rate toward the player (rad/s). */
 const TURN = 2.4;
 
@@ -85,6 +87,8 @@ export class Boxer {
     /** @type {Record<string, THREE.AnimationAction>} */ this.actions = {};
     /** Per action: root travel samples (hips-parent units, relative to the clip's start), its times, last sample time. */
     this.rm = new Map();
+    /** His ring's centre and floor height (world). */
+    this.ring = new Float64Array(3);
     const hipsTrack = `${this.hips.name}.position`;
     for (const clip of model.animations) {
       if (!want.has(clip.name)) continue;
@@ -155,18 +159,21 @@ export class Boxer {
    * Put him in the room, facing a direction.
    * @param {number} x @param {number} y floor height @param {number} z @param {number} yaw
    */
-  place(x, y, z, yaw) {
+  place(x, y, z, yaw, keep = false) {
     this.root.position.set(x, y, z);
+    this.ring[0] = x; this.ring[1] = y; this.ring[2] = z;
     this.yaw = yaw;
     this.root.rotation.set(0, yaw, 0);
     this.root.visible = true;
+    const was = this.has;
     this.has = true;
+    this.hb.has = false; // no sweep across the move
+    if (keep && was) return; // moved with his damage, blood and state
     this.reaction = new Reaction(this.reaction.meta, this.rand);
     this.damage = new Damage(this.rand);
     this.seq = -1;
     this.nWet = 0;
     this.gore.reset();
-    this.hb.has = false;
   }
 
   hide() { this.has = false; this.root.visible = false; this.gore.drops.count = 0; }
@@ -240,8 +247,10 @@ export class Boxer {
         let d = want - this.yaw; d = Math.atan2(Math.sin(d), Math.cos(d));
         const step = TURN * dt;
         this.yaw += d > step ? step : d < -step ? -step : d;
-        if (dist > FAR && Math.abs(d) < 0.5) R.step('Short_Step_Forward');
-        else if (dist < NEAR) R.step('Step_Backward');
+        // a step only where his ring has room for it (~0.3 m), else he holds his ground
+        const ux = dx / (dist || 1), uz = dz / (dist || 1), px = root.position.x - this.ring[0], pz = root.position.z - this.ring[2];
+        if (dist > FAR && Math.abs(d) < 0.5 && Math.hypot(px + ux * 0.3, pz + uz * 0.3) <= RING_R) R.step('Short_Step_Forward');
+        else if (dist < NEAR && Math.hypot(px - ux * 0.3, pz - uz * 0.3) <= RING_R) R.step('Step_Backward');
       }
     }
     if (R.seq !== this.seq) { this.seq = R.seq; this.play(R.clip, R.offset, R.fade, R.loop, R.timeScale); }
@@ -253,7 +262,10 @@ export class Boxer {
     const s = root.scale.x, c = Math.cos(this.yaw), sn = Math.sin(this.yaw);
     root.position.x += (this._v.x * c + this._v.z * sn) * s;
     root.position.z += (-this._v.x * sn + this._v.z * c) * s;
-    if (world && world.built) { const fy = world.floorY(root.position.x, root.position.z); if (Number.isFinite(fy)) root.position.y = fy; }
+    // he stays in his ring, on its floor (the house's floor height under him can be a rug edge or a scan error)
+    const rx = root.position.x - this.ring[0], rz = root.position.z - this.ring[2], rd = Math.hypot(rx, rz);
+    if (rd > RING_R) { root.position.x = this.ring[0] + rx * RING_R / rd; root.position.z = this.ring[2] + rz * RING_R / rd; }
+    root.position.y = this.ring[1];
     root.rotation.y = this.yaw;
     root.updateMatrixWorld(true);
     this.hb.update(this.jointWorld, dt);

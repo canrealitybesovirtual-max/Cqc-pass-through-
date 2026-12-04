@@ -67,6 +67,8 @@ try {
   const noXr = await page.textContent('#support');
   ok('no-WebXR message', /not available|not supported/i.test(noXr), noXr);
   ok('no-WebXR: buttons disabled', await page.evaluate(() => document.getElementById('bPlay').disabled));
+  ok('page: one button (Scan house); the rest only with ?dev', await page.evaluate(() => !document.getElementById('bScan').hidden
+    && ['bPlay', 'bProbe', 'bBounds', 'bVR'].every((id) => document.getElementById(id).hidden)));
   ok('no-WebXR: app files not downloaded', await page.evaluate(() => window.__app?.preload?.state === 'idle'));
 
   // ---- With the emulator (?upload=1: the automatic diagnostics upload runs, against the stub above)
@@ -435,6 +437,16 @@ try {
   ok('boxing: the blows bruise him on the GPU (damage map painted around the contacts, the sim ticking)', gore.ok && gore.ticks > bx0.ticks && gore.texels > 20 && gore.red > 1,
     JSON.stringify(gore));
   report.boxing = gore;
+  // his ring: after the blows and reactions he is still within it, on its floor; holding A moves it (he keeps his damage)
+  const ring = await page.evaluate(async () => {
+    const k = window.__app.play, B = k.boxer, p = B.root.position, wait = (ms) => new Promise((r) => setTimeout(r, ms));
+    const before = { d: Math.hypot(p.x - B.ring[0], p.z - B.ring[2]), dy: Math.abs(p.y - B.ring[1]), blows: B.blows };
+    const g = window.__iwer.controllers.right, r0 = [...B.ring];
+    g.updateButtonValue('a-button', 1); await wait(1400); g.updateButtonValue('a-button', 0); await wait(300);
+    return { ...before, moved: k.boxerPlaced && !!B.root.visible, shift: +Math.hypot(B.ring[0] - r0[0], B.ring[2] - r0[2]).toFixed(3), blowsAfter: B.blows, dHead: Math.hypot(B.ring[0] - k.player.head.x, B.ring[2] - k.player.head.z) };
+  });
+  ok('boxing: he stays in his ring (≤ 0.5 m from its centre, on its floor); hold A re-places it in front of you, damage kept',
+    ring.d <= 0.501 && ring.dy < 1e-6 && ring.moved && ring.blowsAfter === ring.blows && ring.dHead > 0.6 && ring.dHead < 1.5, JSON.stringify(ring));
 
   // ---- Roam: a reference-space reset with a transform once the house is ready: the world moved and rebuilt in the
   // worker, one warm draw, ready again; then the inverse reset puts it back
