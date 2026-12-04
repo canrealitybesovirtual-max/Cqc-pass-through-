@@ -4,5 +4,5 @@
   "models": { "boxer": "models/boxer.glb" },
   "data": { "boxer_gore": "models/boxer_gore.bin" },
   "sounds": {},
-  "bytes": { "models/boxer.glb": 7134456, "models/boxer_gore.bin": 1337504 }
+  "bytes": { "models/boxer.glb": 7134788, "models/boxer_gore.bin": 1337500 }
 }

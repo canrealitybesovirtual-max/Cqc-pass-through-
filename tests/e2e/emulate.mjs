@@ -379,8 +379,10 @@ try {
   const jab = async (hand, bone, stopShort) => page.evaluate(async ([h, b, short]) => {
     const THREE = await import('three');
     const k = window.__app.play, B = k.boxer, c = window.__iwer.controllers[h];
+    B.brain.off = true; // a scripted punch at a still target (his fight is checked on its own below)
     // back in guard and settled (a knockdown holds him down up to ~9 s; after a reaction he may step back in)
-    for (let i = 0, still = 0; i < 200 && still < 6; i++) { await new Promise((r) => setTimeout(r, 100)); still = B.reaction.state === 'guard' ? still + 1 : 0; }
+    for (let i = 0, still = 0; i < 200 && still < 6; i++) { await new Promise((r) => setTimeout(r, 100)); const p = B.root.position, ph = k.player.head; let dy = Math.atan2(ph.x - p.x, ph.z - p.z) - B.yaw; dy = Math.atan2(Math.sin(dy), Math.cos(dy));
+      still = B.reaction.state === 'guard' && Math.abs(dy) < 0.03 ? still + 1 : 0; }
     // hold his pose while the punch is aimed and thrown (headless frames are long; his guard sways several cm a frame)
     B.mixer.timeScale = 0;
     const T = B.bones[B.bones.findIndex((x) => x.name === b)].getWorldPosition(new THREE.Vector3());
@@ -409,7 +411,8 @@ try {
       end = hit ? 0.55 - hit.t * 0.61 + 0.1 : 0.3;
     }
     at(end); await wait(150); B.mixer.timeScale = 1; await wait(250);
-    const out = { blows: B.blows - blows, last: { ...B.lastBlow }, state: B.reaction.state, clip: B.reaction.clip, dir: D.toArray().map((x) => +x.toFixed(2)) };
+    let fl = 0; for (let i = 0; i < 15; i++) fl = Math.max(fl, Math.abs(B.flinch.th[i])); // the head chain's flinch (Spine..Head)
+    const out = { blows: B.blows - blows, last: { ...B.lastBlow }, state: B.reaction.state, clip: B.reaction.clip, dir: D.toArray().map((x) => +x.toFixed(2)), fl: +fl.toFixed(3) };
     at(0.55); await wait(300);
     c.position.set(h === 'left' ? -0.25 : 0.25, 1.5, -0.4);
     return out;
@@ -419,7 +422,7 @@ try {
   ok('boxing: a punch that stops short of his face touches nothing (no blow in the air)', bx0 && miss.blows === 0, JSON.stringify(miss));
   const hHead = await jab('right', 'mixamorigHead', false);
   ok('boxing: a straight to the face lands once, on a face zone, and he reacts', hHead.blows === 1 && /^(nose|mouth|chin|jaw_|brow_|eye_|cheek_|forehead|temple_)/.test(hHead.last.zone)
-    && hHead.last.speed > 1.2 && ['react', 'falling', 'pending'].includes(hHead.state), JSON.stringify(hHead));
+    && hHead.last.speed > 1.2 && (['react', 'falling', 'pending'].includes(hHead.state) || hHead.fl > 0.02), JSON.stringify(hHead));
   await page.waitForTimeout(1500);
   const hBody = await jab('left', 'mixamorigSpine1', false);
   ok('boxing: a body shot lands on his torso (or his guard)', hBody.blows === 1 && /^(solar|stomach|liver|spleen|ribs_|chest|guard)/.test(hBody.last.zone), JSON.stringify(hBody));
@@ -445,8 +448,31 @@ try {
     g.updateButtonValue('a-button', 1); await wait(1400); g.updateButtonValue('a-button', 0); await wait(300);
     return { ...before, moved: k.boxerPlaced && !!B.root.visible, shift: +Math.hypot(B.ring[0] - r0[0], B.ring[2] - r0[2]).toFixed(3), blowsAfter: B.blows, dHead: Math.hypot(B.ring[0] - k.player.head.x, B.ring[2] - k.player.head.z) };
   });
-  ok('boxing: he stays in his ring (≤ 0.5 m from its centre, on its floor; root travel in metres, the rig at 0.0098); hold A re-places it in front of you, damage kept',
-    ring.d <= 0.501 && ring.dy < 1e-6 && Math.abs(ring.rmScale - 0.0098) < 0.0005 && ring.moved && ring.blowsAfter === ring.blows && ring.dHead > 0.6 && ring.dHead < 1.5, JSON.stringify(ring));
+  ok('boxing: he stays in his arena (≤ 1.5 m from its centre, on its floor; root travel in metres, the rig at 0.0098); hold A re-places it in front of you, damage kept',
+    ring.d <= 1.501 && ring.dy < 1e-6 && Math.abs(ring.rmScale - 0.0098) < 0.0005 && ring.moved && ring.blowsAfter === ring.blows && ring.dHead > 0.6 && ring.dHead < 1.5, JSON.stringify(ring));
+
+  // b0.4: his fight. Left alone in front of him (your hands up in a guard), he presses and punches: his fists land on
+  // you (red flash, haptics, the hit sound) or on your gloves; the fight's sounds are synthesised at load and play;
+  // he never walks into your body
+  const fight = await page.evaluate(async () => {
+    const k = window.__app.play, B = k.boxer, au = k.audio, wait = (ms) => new Promise((r) => setTimeout(r, ms));
+    const plays0 = au.stats.plays, missing0 = au.stats.missing, s0 = { ...B.brain.stats };
+    B.brain.off = false;
+    let minSep = 9, flash = 0;
+    for (let i = 0; i < 100; i++) {
+      await wait(100);
+      minSep = Math.min(minSep, Math.hypot(B.root.position.x - k.player.head.x, B.root.position.z - k.player.head.z));
+      flash = Math.max(flash, k.hitFlash.a);
+      if (B.hitsOnYou + B.blocksByYou >= 2 && i > 40) break;
+    }
+    const banks = ['box_face', 'box_body', 'box_guard', 'box_whoosh', 'box_exhale', 'box_step', 'box_grunt', 'box_fall', 'box_hit_me'].map((n) => (au.buffers[n] || []).length);
+    return { attacks: B.brain.stats.attacks - s0.attacks, steps: B.brain.stats.steps - s0.steps, hits: B.hitsOnYou, blocked: B.blocksByYou, flash: +flash.toFixed(2),
+      plays: au.stats.plays - plays0, missing: au.stats.missing - missing0, banks, minSep: +minSep.toFixed(3) };
+  });
+  ok('boxing: he presses and punches; his fists land on you (flash) or your guard; the synthesised fight sounds play; he keeps out of your body',
+    fight.attacks >= 2 && fight.hits + fight.blocked >= 1 && (fight.hits === 0 || fight.flash > 0) && fight.plays > 3 && fight.missing === 0
+    && fight.banks.every((n) => n >= 2) && fight.minSep >= 0.4, JSON.stringify(fight));
+  report.fight = fight;
 
   // ---- Roam: a reference-space reset with a transform once the house is ready: the world moved and rebuilt in the
   // worker, one warm draw, ready again; then the inverse reset puts it back

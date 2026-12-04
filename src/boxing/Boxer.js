@@ -7,26 +7,37 @@ import { Reaction, reactionClips, GUARD } from './Reaction.js';
 import { Face } from './Face.js';
 import { Spray } from './Spray.js';
 import { Gore } from './Gore.js';
+import { Flinch, JOINTS as FL_JOINTS, chainFor, impulseOf } from './Flinch.js';
+import { Brain, Senses, brainClips } from './Brain.js';
 
 /**
- * The sparring partner in the room (b0.2: he takes punches; his own attacks come next).
+ * The sparring partner in the room: he takes punches, reads yours, slips and covers, presses and punches back.
  *
  * Each frame (`update`): the reaction state machine picks clips; the mixer plays them with root motion (each clip's
  * hips travel is taken off the hips and moves the whole boxer, weighted through crossfades, so a big shot drives him
  * back across the floor with his feet planted); the hitboxes follow his joints; both gloves are swept against them;
  * a blow is classified (zone, severity) and becomes a reaction, a facial grimace, bruising/swelling/cuts on the body
- * and, where blood is already on the skin, flung drops. Between blows he turns to keep facing you and steps in or
- * back to keep his distance.
+ * and, where blood is already on the skin, flung drops. On top of the mocap, every blow drives spring-damped joints
+ * (Flinch: the head snaps and the trunk gives by the glove's momentum) and shoves his body. The fight decisions are
+ * Brain's (anticipation-based defence, pressing offence, footwork); his fists are swept against your gloves, head and
+ * torso. He collides with the room (the scan's mesh) and keeps out of your body.
  *
  * Zero allocations per frame (temps are fields; the mixer's own interpolant pools are primed in the warm-up).
  */
 
-/** Distance he keeps from the player's head (horizontal, m): steps in past FAR, back inside NEAR. */
-const NEAR = 0.75, FAR = 1.55;
-/** His ring: he moves (footwork, knock-backs) only within this radius (m) of the spot he was placed on, on its floor. */
+/** Clear floor checked around the spot he is placed on (m; Play's placement). */
 export const RING_R = 0.5;
+/** He moves (footwork, knock-backs) only within this radius (m) of that spot; the room's walls stop him first. */
+export const ARENA_R = 1.5;
+/** Body radius against walls and furniture (m), and the closest his body comes to yours (horizontal, head to head). */
+const BODY_R = 0.26, SEP = 0.42;
 /** Turn rate toward the player (rad/s). */
-const TURN = 2.4;
+const TURN = 2.6;
+/** His fist: a sphere (m) 70% of the way from the wrist to the middle knuckle. Faster than SWING (m/s) it whooshes;
+ * slower than LAND it is a push, not a punch. */
+const FIST_R = 0.05, SWING = 4.5, LAND = 2.2;
+/** Probe heights (m above his floor) for walls and furniture. */
+const PROBE_LO = 0.45, PROBE_HI = 1.15;
 
 export class Boxer {
   /**
@@ -60,6 +71,7 @@ export class Boxer {
     this.root.updateMatrixWorld(true);
     const rootInv = new THREE.Matrix4().copy(this.root.matrixWorld).invert();
     /** @type {THREE.Matrix4[]} */ this.rest = this.bones.map((b) => new THREE.Matrix4().multiplyMatrices(rootInv, b.matrixWorld));
+    { const fi = H.joints.indexOf('mixamorigLeftFoot'); this._ankle0 = fi >= 0 ? this.rest[fi].elements[13] : 0.08; }
     /** @type {THREE.BufferGeometry[]} */ const restGeos = [];
     const v = new THREE.Vector3();
     for (const m of meshes) {
@@ -83,7 +95,7 @@ export class Boxer {
 
     // ── animation: one action per clip used, root motion taken off the hips ──
     this.mixer = new THREE.AnimationMixer(this.root);
-    const want = new Set([...reactionClips(), 'Short_Step_Forward', 'Step_Backward']);
+    const want = new Set([...reactionClips(), ...brainClips()]);
     /** @type {Record<string, THREE.AnimationAction>} */ this.actions = {};
     /** Per action: root travel samples (hips-parent units, relative to the clip's start), its times, last sample time. */
     this.rm = new Map();
@@ -106,6 +118,28 @@ export class Boxer {
     }
     for (const n of want) if (!this.actions[n]) throw new Error(`Boxer: clip ${n} missing`);
     this.actionList = Object.values(this.actions);
+    // ── b0.4: physics flinch, the fight brain, his fists, his feet ──
+    this.flinch = new Flinch();
+    /** @type {THREE.Bone[]} */ this.flBones = FL_JOINTS.map((j) => { const b = byName.get('mixamorig' + j.name); if (!b) throw new Error(`Boxer: bone ${j.name} missing`); return b; });
+    this.flIndex = Object.fromEntries(FL_JOINTS.map((j, i) => [j.name, i]));
+    this.brain = new Brain(H.clips, rand);
+    this.senses = new Senses();
+    const jb = (/** @type {string} */ n) => { const b = byName.get('mixamorig' + n); if (!b) throw new Error(`Boxer: bone ${n} missing`); return /** @type {THREE.Bone} */ (b); };
+    this.wrist = [jb('LeftHand'), jb('RightHand')];
+    this.knuckle = [jb('LeftHandMiddle1'), jb('RightHandMiddle1')];
+    this.spine1 = jb('Spine1'); this.spine2 = jb('Spine2');
+    this.feet = [jb('LeftFoot'), jb('RightFoot')];
+    /** Fists: position now and last frame (world), landed/whooshed this attack. */
+    this.fist = new Float64Array(6); this.fistPrev = new Float64Array(6); this.fistInit = false;
+    this.fistDone = [false, false]; this.whooshed = [false, false];
+    /** Feet: ankle height in his rest pose (m above his floor), lifted flags, last step time, last height. */
+    this.ankleRest = 0.08; this.footUp = [false, false]; this.footT = new Float64Array(2); this.footY = new Float64Array(2);
+    /** Room probes (his frame): forward, back, his left, his right are clear for a step. */
+    this.probeT = 0; this.clear = [true, true, true, true];
+    this.youHurt = 0; this.hitsOnYou = 0; this.blocksByYou = 0; this.prevState = 'guard'; this.atkSeq = -1;
+    /** Sound, haptics and the hit flash, set by Play: { sound(key,x,y,z,gain,rate), ui(key,gain), haptic(hand,i,ms), hurt(sev) }. */
+    /** @type {{ sound: Function, ui: Function, haptic: Function, hurt: Function }|null} */ this.fx = null;
+    this._q = new THREE.Quaternion(); this._ax = new THREE.Vector3(); this._mv = new Float64Array(2);
     this.faceIn = { dazed: 0, swellL: 0, swellR: 0, down: false };
     /** @type {THREE.AnimationAction|null} */ this.cur = null;
     this.seq = -1;
@@ -170,12 +204,15 @@ export class Boxer {
     const was = this.has;
     this.has = true;
     this.hb.has = false; // no sweep across the move
+    this.fistInit = false; this.probeT = 0; this.ankleRest = this._ankle0;
     if (keep && was) return; // moved with his damage, blood and state
     this.reaction = new Reaction(this.reaction.meta, this.rand);
     this.damage = new Damage(this.rand);
     this.seq = -1;
     this.nWet = 0;
     this.gore.reset();
+    this.flinch.reset(); this.brain.reset(); this.youHurt = 0; this.hitsOnYou = 0; this.blocksByYou = 0;
+    this.prevState = 'guard'; this.atkSeq = -1; this.probeT = 0;
   }
 
   hide() { this.has = false; this.root.visible = false; this.gore.drops.count = 0; }
@@ -236,37 +273,68 @@ export class Boxer {
     if (!this.has) return;
     this.world = world;
     this.time = t;
-    const R = this.reaction, D = this.damage;
+    const R = this.reaction, D = this.damage, F = this.flinch, root = this.root;
     D.update(dt);
     R.update(dt, D.dazed);
     if (R.gotUp) D.getUp();
-    // footwork and facing in his guard
-    const root = this.root;
+    const c = Math.cos(this.yaw), sn = Math.sin(this.yaw);
+    // your gloves (tracked before he decides: he reads them)
+    if (input) {
+      this.strike.gloves[0].track(input.left.hasGrip ? input.left.grip : null, dt);
+      this.strike.gloves[1].track(input.right.hasGrip ? input.right.grip : null, dt);
+    }
+    // ── what he perceives, and what he does ──
     if (player.valid) {
-      const dx = player.head.x - root.position.x, dz = player.head.z - root.position.z, dist = Math.hypot(dx, dz);
-      if (R.state === 'guard') {
-        const want = Math.atan2(dx, dz);
-        let d = want - this.yaw; d = Math.atan2(Math.sin(d), Math.cos(d));
-        const step = TURN * dt;
+      this.sense(dt, player, c, sn);
+      const cmd = this.brain.think(dt, this.senses);
+      if (cmd.type === 'attack') R.attack(cmd.clip, cmd.offset, cmd.ts);
+      else if (cmd.type === 'evade') R.evade(cmd.clip, cmd.offset, cmd.ts);
+      else if (cmd.type === 'step') R.step(cmd.clip);
+      // he turns to face you: fully in his guard and footwork, while a punch is loading, not mid-slip or reeling
+      const st = R.state, rate = st === 'guard' || st === 'step' ? TURN : st === 'attack' && R.t < 0.35 ? TURN * 0.8 : 0;
+      if (rate > 0) {
+        let d = Math.atan2(player.head.x - root.position.x, player.head.z - root.position.z) - this.yaw; d = Math.atan2(Math.sin(d), Math.cos(d));
+        const step = rate * dt;
         this.yaw += d > step ? step : d < -step ? -step : d;
-        // a step only where his ring has room for it (~0.3 m), else he holds his ground
-        const ux = dx / (dist || 1), uz = dz / (dist || 1), px = root.position.x - this.ring[0], pz = root.position.z - this.ring[2];
-        if (dist > FAR && Math.abs(d) < 0.5 && Math.hypot(px + ux * 0.3, pz + uz * 0.3) <= RING_R) R.step('Short_Step_Forward');
-        else if (dist < NEAR && Math.hypot(px - ux * 0.3, pz - uz * 0.3) <= RING_R) R.step('Step_Backward');
       }
     }
-    if (R.seq !== this.seq) { this.seq = R.seq; this.play(R.clip, R.offset, R.fade, R.loop, R.timeScale); }
+    if (R.seq !== this.seq) {
+      this.seq = R.seq; this.play(R.clip, R.offset, R.fade, R.loop, R.timeScale);
+      if (R.state === 'attack') { // a new punch: his breath goes out with it
+        this.fistDone[0] = this.fistDone[1] = false; this.whooshed[0] = this.whooshed[1] = false;
+        this.sfxHead('box_exhale', 0.55 + 0.3 * this.rand(), 0.94 + 0.12 * this.rand());
+      }
+    }
     if (this.cur) this.cur.timeScale = R.timeScale;
-    // animate; root travel from every weighted action
+    if (R.state === 'down' && this.prevState !== 'down') this.sfx('box_fall', root.position.x, root.position.y + 0.3, root.position.z, 1, 0.95 + 0.1 * this.rand());
+    this.prevState = R.state;
+    // animate; then the flinch on top (its springs, then each joint's rotation in its parent's frame)
+    F.tone = (1 - 0.45 * D.dazed) * (R.state === 'evade' ? 1.3 : 1);
     this.mixer.update(dt);
+    F.step(dt);
+    for (let j = 0; j < this.flBones.length; j++) {
+      const o = j * 3, x = F.th[o], y = F.th[o + 1], z = F.th[o + 2], a = Math.hypot(x, y, z);
+      if (a < 1e-5) continue;
+      this.flBones[j].quaternion.premultiply(this._q.setFromAxisAngle(this._ax.set(x / a, y / a, z / a), a));
+    }
+    // his punches find your height: the trunk bends toward your head over the punch
+    if (R.state === 'attack' && player.valid) {
+      const m = this.reaction.meta[R.clip], tp = Math.max(m.reachLT ?? 0.4, m.reachRT ?? 0.4), env = Math.max(0, 1 - Math.abs(R.t - tp) / (tp + 0.1));
+      const S = this.senses, pitch = Math.max(-0.18, Math.min(0.32, -Math.atan2(S.youY, Math.max(0.3, S.dist)))) * env * 0.5;
+      if (pitch !== 0) { this.bend(this.spine1, c, -sn, pitch); this.bend(this.spine2, c, -sn, pitch); }
+    }
+    const sc = root.scale.x * this.rmScale;
+    if (F.dip < -1e-4) this.hips.position.y += F.dip / sc; // his knees give on a hard shot
+    // root travel (every weighted action) and the flinch's shove, out of your body, inside his arena, off the walls
     this._v.set(0, 0, 0);
     for (let i = 0; i < this.actionList.length; i++) this.travel(this.actionList[i]);
-    const s = root.scale.x * this.rmScale, c = Math.cos(this.yaw), sn = Math.sin(this.yaw);
-    root.position.x += (this._v.x * c + this._v.z * sn) * s;
-    root.position.z += (-this._v.x * sn + this._v.z * c) * s;
-    // he stays in his ring, on its floor (the house's floor height under him can be a rug edge or a scan error)
-    const rx = root.position.x - this.ring[0], rz = root.position.z - this.ring[2], rd = Math.hypot(rx, rz);
-    if (rd > RING_R) { root.position.x = this.ring[0] + rx * RING_R / rd; root.position.z = this.ring[2] + rz * RING_R / rd; }
+    let mx = (this._v.x * c + this._v.z * sn) * sc, mz = (-this._v.x * sn + this._v.z * c) * sc;
+    F.rootStep(dt, this._mv); mx += this._mv[0]; mz += this._mv[1];
+    if (player.valid) {
+      const dx = root.position.x + mx - player.head.x, dz = root.position.z + mz - player.head.z, d = Math.hypot(dx, dz);
+      if (d < SEP && d > 1e-4) { mx += dx / d * (SEP - d); mz += dz / d * (SEP - d); }
+    }
+    this.move(mx, mz);
     root.position.y = this.ring[1];
     root.rotation.y = this.yaw;
     root.updateMatrixWorld(true);
@@ -276,22 +344,151 @@ export class Boxer {
     const fi = this.faceIn;
     fi.dazed = D.dazed; fi.swellL = sw.eye_l + sw.brow_l * 0.5; fi.swellR = sw.eye_r + sw.brow_r * 0.5; fi.down = R.state === 'down' || R.state === 'out';
     this.face.update(dt, fi, /** @type {any} */ (this.body.morphTargetInfluences));
-    // the gloves
+    // your gloves on him
     const fx = Math.sin(this.yaw), fz = Math.cos(this.yaw);
-    if (input) {
-      this.strike.gloves[0].track(input.left.hasGrip ? input.left.grip : null, dt);
-      this.strike.gloves[1].track(input.right.hasGrip ? input.right.grip : null, dt);
-      for (let h = 0; h < 2; h++) {
-        const b = this.strike.test(/** @type {0|1} */ (h), fx, fz);
-        if (b) this.onBlow(b);
-      }
+    if (input) for (let h = 0; h < 2; h++) {
+      const b = this.strike.test(/** @type {0|1} */ (h), fx, fz);
+      if (b) this.onBlow(b);
     }
+    // his fists on you; his feet on the floor
+    this.fists(dt, player);
+    this.footfalls(t, dt);
+    this.youHurt = Math.max(0, this.youHurt - dt * 0.08);
     // bleeding sources accumulate blood on the skin (CPU estimate, for the drops)
     for (let i = 0; i < this.nWet; i++) { const o = i * 4 + 3; this.wet[o] = Math.min(3, this.wet[o] * Math.exp(-dt / 90) + dt * 0.08); }
     this.spray.step(dt, root.position.y, this._ray);
     this.gore.draw(this.spray, t);
     this.gore.update(dt);
   }
+
+  /** @private rotate a bone by `a` rad about a world axis (x, 0, z), in its parent's frame */
+  bend(bone, x, z, a) {
+    const e = /** @type {THREE.Object3D} */ (bone.parent).matrixWorld.elements;
+    const sx = Math.hypot(e[0], e[1], e[2]) || 1, sy = Math.hypot(e[4], e[5], e[6]) || 1, sz = Math.hypot(e[8], e[9], e[10]) || 1;
+    const ax = (e[0] * x + e[2] * z) / sx, ay = (e[4] * x + e[6] * z) / sy, az = (e[8] * x + e[10] * z) / sz, l = Math.hypot(ax, ay, az) || 1;
+    bone.quaternion.premultiply(this._q.setFromAxisAngle(this._ax.set(ax / l, ay / l, az / l), a));
+  }
+
+  /** @private move his root by (mx, mz) (world, m): kept in his arena, stopped and slid along walls and furniture */
+  move(mx, mz) {
+    const p = this.root.position, W = this.world;
+    const ax = p.x + mx - this.ring[0], az = p.z + mz - this.ring[2], ad = Math.hypot(ax, az);
+    if (ad > ARENA_R) { mx = this.ring[0] + ax * ARENA_R / ad - p.x; mz = this.ring[2] + az * ARENA_R / ad - p.z; }
+    const l = Math.hypot(mx, mz);
+    if (l < 1e-6) return;
+    if (W && W.built && !this.free(p.x, p.z, mx, mz, l)) {
+      this.flinch.vx = this.flinch.vz = 0; // he hits the wall: the shove stops there
+      if (Math.abs(mx) > 1e-6 && this.free(p.x, p.z, mx, 0, Math.abs(mx))) mz = 0;
+      else if (Math.abs(mz) > 1e-6 && this.free(p.x, p.z, 0, mz, Math.abs(mz))) mx = 0;
+      else return;
+    }
+    p.x += mx; p.z += mz;
+  }
+
+  /** @private is the room clear for his body from (x, z) along (mx, mz) (length l), at knee and chest height? */
+  free(x, z, mx, mz, l) {
+    const W = this.world, k = (l + BODY_R) / l, ex = x + mx * k, ez = z + mz * k, y = this.ring[1];
+    return W.segmentClear(x, y + PROBE_LO, z, ex, y + PROBE_LO, ez) && W.segmentClear(x, y + PROBE_HI, z, ex, y + PROBE_HI, ez);
+  }
+
+  /** @private fill the brain's senses (his frame: origin his head, +X his left, +Z his front) */
+  sense(dt, P, c, sn) {
+    const S = this.senses, R = this.reaction, he = this.head.matrixWorld.elements, hx = he[12], hy = he[13], hz = he[14];
+    S.state = R.state; S.stateT = R.t;
+    S.dist = Math.hypot(P.head.x - hx, P.head.z - hz);
+    S.youY = P.head.y - hy;
+    for (let h = 0; h < 2; h++) {
+      const g = this.strike.gloves[h], o = h * 3;
+      S.gHas[h] = g.has;
+      if (!g.has) continue;
+      const wx = g.p[0] - hx, wz = g.p[2] - hz, k = g.hi * 3, vx = g.hv[k], vz = g.hv[k + 2];
+      S.gp[o] = wx * c - wz * sn; S.gp[o + 1] = g.p[1] - hy; S.gp[o + 2] = wx * sn + wz * c;
+      S.gv[o] = vx * c - vz * sn; S.gv[o + 1] = g.hv[k + 1]; S.gv[o + 2] = vx * sn + vz * c;
+    }
+    S.dazed = this.damage.dazed; S.bodyLoad = this.damage.bodyLoad;
+    S.youHurt = Math.min(1, this.youHurt);
+    const ux = (P.head.x - hx) / (S.dist || 1), uz = (P.head.z - hz) / (S.dist || 1);
+    S.youBack = P.vel ? P.vel.x * ux + P.vel.z * uz : 0;
+    // the room around him, 4 times a second: is there floor for a step (forward, back, his left, his right)?
+    if ((this.probeT -= dt) <= 0) {
+      this.probeT = 0.25;
+      const W = this.world, p = this.root.position;
+      for (let i = 0; i < 4; i++) {
+        // his frame → world: forward (sn, c), back, left (c, -sn), right
+        const dx = i === 0 ? sn : i === 1 ? -sn : i === 2 ? c : -c, dz = i === 0 ? c : i === 1 ? -c : i === 2 ? -sn : sn;
+        const ex = p.x + dx * 0.45 - this.ring[0], ez = p.z + dz * 0.45 - this.ring[2];
+        this.clear[i] = Math.hypot(ex, ez) <= ARENA_R && (!W || !W.built || this.free(p.x, p.z, dx * 0.45, dz * 0.45, 0.45));
+      }
+      S.canFwd = this.clear[0]; S.canBack = this.clear[1]; S.canLeft = this.clear[2]; S.canRight = this.clear[3];
+    }
+  }
+
+  /** @private his fists, swept against your gloves (a block), head and torso; and the swing's whoosh */
+  fists(dt, P) {
+    const F = this.fist, Q = this.fistPrev, R = this.reaction;
+    for (let h = 0; h < 2; h++) {
+      const w = this.wrist[h].matrixWorld.elements, k = this.knuckle[h].matrixWorld.elements, o = h * 3;
+      Q[o] = F[o]; Q[o + 1] = F[o + 1]; Q[o + 2] = F[o + 2];
+      F[o] = w[12] + (k[12] - w[12]) * 0.7; F[o + 1] = w[13] + (k[13] - w[13]) * 0.7; F[o + 2] = w[14] + (k[14] - w[14]) * 0.7;
+    }
+    if (!this.fistInit) { Q.set(F); this.fistInit = true; return; }
+    if (R.state !== 'attack' || dt <= 0) return;
+    for (let h = 0; h < 2; h++) {
+      const o = h * 3, dx = F[o] - Q[o], dy = F[o + 1] - Q[o + 1], dz = F[o + 2] - Q[o + 2], speed = Math.hypot(dx, dy, dz) / dt;
+      if (speed > SWING && !this.whooshed[h]) { this.whooshed[h] = true; this.sfx('box_whoosh', F[o], F[o + 1], F[o + 2], Math.min(1, (speed - SWING) / 4 + 0.4), 0.9 + speed * 0.025); }
+      if (this.fistDone[h] || speed < LAND || !P.valid) continue;
+      for (let s = 1; s <= 8; s++) {
+        const f = s / 8, x = Q[o] + dx * f, y = Q[o + 1] + dy * f, z = Q[o + 2] + dz * f;
+        // your gloves first: a block
+        let hit = 0, gi = -1;
+        for (let g = 0; g < 2; g++) {
+          const G = this.strike.gloves[g];
+          if (G.has && Math.hypot(x - G.p[0], y - G.p[1], z - G.p[2]) < 0.065 + FIST_R) { hit = 3; gi = g; break; }
+        }
+        if (!hit && Math.hypot(x - P.head.x, y - P.head.y, z - P.head.z) < P.headRadius + FIST_R) hit = 1;
+        if (!hit && segDist(x, y, z, P.torsoTop, P.torsoBottom) < P.torsoRadius + FIST_R) hit = 2;
+        if (!hit) continue;
+        this.fistDone[h] = true;
+        const sev = Math.min(1.5, (speed / 7) ** 2);
+        if (hit === 3) {
+          this.blocksByYou++;
+          this.sfx('box_guard', x, y, z, 0.5 + 0.5 * Math.min(1, sev), 0.95 + 0.1 * this.rand());
+          this.haptic(gi, 0.35 + 0.5 * Math.min(1, sev), 45);
+        } else {
+          this.hitsOnYou++;
+          this.youHurt += sev * (hit === 1 ? 0.5 : 0.3);
+          if (this.fx) { this.fx.ui('box_hit_me', 0.6 + 0.4 * Math.min(1, sev), hit === 1 ? 1 : 0.85); this.fx.hurt(hit === 1 ? sev : sev * 0.5); }
+          this.haptic(0, 0.6 + 0.4 * Math.min(1, sev), hit === 1 ? 90 : 60); this.haptic(1, 0.6 + 0.4 * Math.min(1, sev), hit === 1 ? 90 : 60);
+        }
+        break;
+      }
+    }
+  }
+
+  /** @private a foot lifting and planting again: a step on the floor (soft for a shuffle, firm for a step) */
+  footfalls(t, dt) {
+    const y0 = this.ring[1] + this.ankleRest;
+    for (let f = 0; f < 2; f++) {
+      const e = this.feet[f].matrixWorld.elements, y = e[13] - y0, vy = dt > 0 ? (y - this.footY[f]) / dt : 0;
+      this.footY[f] = y;
+      if (!this.footUp[f]) { if (y > 0.035) this.footUp[f] = true; continue; }
+      if (y < 0.012) {
+        this.footUp[f] = false;
+        if (t - this.footT[f] < 0.18) continue;
+        this.footT[f] = t;
+        this.sfx('box_step', e[12], this.ring[1] + 0.02, e[14], Math.min(1, 0.3 + Math.max(0, -vy) * 0.8), 0.92 + 0.16 * this.rand());
+      }
+    }
+  }
+
+  /** @private a sound at a point (Play's audio) */
+  sfx(key, x, y, z, gain, rate) { if (this.fx) this.fx.sound(key, x, y, z, gain, rate); }
+
+  /** @private a sound at his mouth */
+  sfxHead(key, gain, rate) { const e = this.head.matrixWorld.elements; this.sfx(key, e[12], e[13], e[14], gain, rate); }
+
+  /** @private a haptic pulse on your hand (0 left, 1 right) */
+  haptic(h, i, ms) { if (this.fx) this.fx.haptic(h, i, ms); }
 
   /**
    * World point → his rest-pose body space (root-local, where the position map lives), through the struck joint.
@@ -320,7 +517,13 @@ export class Boxer {
       zone = headZone(L.x, L.y, L.z, this.eyeY, this.eyeZ); // the head's local frame: the bake's units
     } else zone = bodyZone(b.region, lnx, lnz);
     const d = D.hit(zone, b.speed, b.type);
+    const seq0 = R.seq;
     R.onBlow(d, dX, dY, dZ);
+    this.knock(b, d, R.seq !== seq0);
+    // the sound of it: glove on face, on the body, on his guard; a grunt when it hurts
+    const g = Math.min(1, 0.25 + 0.75 * Math.min(1, d.severity)), rt = 0.92 + 0.16 * this.rand();
+    this.sfx(d.react === 'block' ? 'box_guard' : d.head ? 'box_face' : 'box_body', b.x, b.y, b.z, g, rt);
+    if (d.react !== 'block' && d.react !== 'light' && this.rand() < 0.75) this.sfxHead('box_grunt', 0.5 + 0.4 * Math.min(1, d.effect), 0.9 + 0.2 * this.rand());
     this.face.hit(d.effect, d.react === 'winded');
     this.blows++;
     const lb = this.lastBlow; lb.zone = zone; lb.speed = b.speed; lb.type = b.type; lb.react = d.react; lb.cut = d.cut;
@@ -362,6 +565,25 @@ export class Boxer {
     if (n > 0) this.spray.emit(b.x, b.y, b.z, b.nx, b.ny, b.nz, b.vx, b.vy, b.vz, n, d.spray);
   }
 
+  /**
+   * @private the blow's momentum into his body: angular impulses down the struck chain (r × J about each joint) and a
+   * shove of the whole body; less where a mocap reaction already carries the hit
+   */
+  knock(b, d, clip) {
+    const ch = chainFor(b.region), F = this.flinch;
+    if (!ch.joints.length) return;
+    const vl = Math.hypot(b.vx, b.vy, b.vz) || 1, J = impulseOf(b.speed, ch.m) * (clip ? 0.55 : 1);
+    const jx = b.vx / vl * J, jy = b.vy / vl * J, jz = b.vz / vl * J;
+    for (let k = 0; k < ch.joints.length; k++) {
+      const j = this.flIndex[ch.joints[k]], bone = this.flBones[j], e = bone.matrixWorld.elements;
+      const rx = b.x - e[12], ry = b.y - e[13], rz = b.z - e[14];
+      F.impulse(j, ry * jz - rz * jy, rz * jx - rx * jz, rx * jy - ry * jx, /** @type {THREE.Object3D} */ (bone.parent).matrixWorld.elements, ch.share[k]);
+    }
+    // the trunk takes the linear momentum (a guard blow mostly stays in the arms); hard shots buckle the knees
+    const share = d.react === 'block' ? 0.35 : 1;
+    F.push(jx * share, jz * share, d.react === 'block' ? 0 : Math.min(1, Math.max(0, d.effect - 0.35) * 1.5 + 0.5 * this.damage.dazed * Math.min(1, d.severity)));
+  }
+
   /** @private a bleeding place (bind space), for the drops */
   addWet(x, y, z, per) {
     for (let i = 0; i < this.nWet; i++) {
@@ -377,6 +599,14 @@ export class Boxer {
     const D = this.damage;
     return { blows: this.blows, headLoad: +D.headLoad.toFixed(3), bodyLoad: +D.bodyLoad.toFixed(3), knockdowns: this.reaction.knockdowns,
       state: this.reaction.state, gore: { ok: this.gore.ok, why: this.gore.why || undefined, ticks: this.gore.ticks, simMaxMs: +this.gore.simMaxMs.toFixed(2) },
-      last: { ...this.lastBlow } };
+      last: { ...this.lastBlow }, brain: { ...this.brain.stats, stamina: +this.brain.stamina.toFixed(2) }, onYou: { hits: this.hitsOnYou, blocked: this.blocksByYou } };
   }
+}
+
+/** Distance from a point to a segment (THREE.Vector3 ends). */
+function segDist(x, y, z, A, B) {
+  const ux = B.x - A.x, uy = B.y - A.y, uz = B.z - A.z, l2 = ux * ux + uy * uy + uz * uz;
+  let f = l2 > 1e-9 ? ((x - A.x) * ux + (y - A.y) * uy + (z - A.z) * uz) / l2 : 0;
+  f = f < 0 ? 0 : f > 1 ? 1 : f;
+  return Math.hypot(x - A.x - ux * f, y - A.y - uy * f, z - A.z - uz * f);
 }

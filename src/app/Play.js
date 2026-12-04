@@ -14,6 +14,7 @@ import { DepthTap } from '../xr/DepthTap.js';
 import { ScanTint } from '../ui/ScanTint.js';
 import { Boxer, RING_R } from '../boxing/Boxer.js';
 import { parseGoreData } from '../boxing/GoreData.js';
+import { HitFlash } from '../boxing/HitFlash.js';
 
 /**
  * The learned overlay as the world used it, for the record (so the desktop replay of the user's house can rebuild
@@ -176,6 +177,17 @@ export class PlayKit {
     } else this.boxerError = 'boxer assets not loaded';
     this.boxerPlaced = false;
     this.boxerKeep = false;
+    // b0.4: his punches on you (a red flash), and the fight's sounds and haptics (functions made once, not per frame)
+    this.hitFlash = new HitFlash(scene);
+    if (this.boxer) {
+      const au = () => this.audio, inp = () => this.ctx.input;
+      this.boxer.fx = {
+        sound: (/** @type {string} */ k, /** @type {number} */ x, /** @type {number} */ y, /** @type {number} */ z, /** @type {number} */ g, /** @type {number} */ r) => { const a = au(); if (a) a.play(k, x, y, z, g, r); },
+        ui: (/** @type {string} */ k, /** @type {number} */ g, /** @type {number} */ r) => { const a = au(); if (a) a.playUI(k, g, r); },
+        haptic: (/** @type {number} */ h, /** @type {number} */ i, /** @type {number} */ ms) => { const I = inp(); if (I) pulse(h ? I.right : I.left, i, ms); },
+        hurt: (/** @type {number} */ sev) => this.hitFlash.hit(sev),
+      };
+    }
     this.aHeldS = 0;
     /** 'explicit' (the page's Scan house), 'auto' (scan when nothing is learned here yet), 'off'. */
     this.scanMode = 'auto';
@@ -237,7 +249,7 @@ export class PlayKit {
 
   /** Everything the warm-up must draw (all already in the scene). */
   warmObjects() {
-    return [...this.worldMeshes, this.scanTint.mesh, ...(this.boxer ? this.boxer.warmObjects() : [])];
+    return [...this.worldMeshes, this.scanTint.mesh, this.hitFlash.mesh, ...(this.boxer ? this.boxer.warmObjects() : [])];
   }
 
   /**
@@ -246,6 +258,7 @@ export class PlayKit {
    */
   setWarm(on) {
     this.scanTint.show(on);
+    this.hitFlash.setWarm(on);
     if (this.boxer) this.boxer.setWarm(on);
   }
 
@@ -836,6 +849,7 @@ export class PlayKit {
     }
     if (!this.boxerPlaced) { this.placeBoxer(this.boxerKeep); this.boxerKeep = false; if (!this.boxerPlaced) return; }
     B.update(dt, t / 1000, this.ctx.input, P, this.world);
+    this.hitFlash.update(dt, P);
   }
 
   /** @private 1.2 m in front of the player (or the clearest nearby direction), his ring clear of the room, facing them */
@@ -921,6 +935,7 @@ export class PlayKit {
     if (!rec) this.learner.end();
     if (this.boxer) this.boxer.hide();
     this.boxerPlaced = false;
+    this.hitFlash.reset();
     this.scanTint.show(false);
     this.scanS.on = false;
     this._bq.active = false;

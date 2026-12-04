@@ -84,6 +84,55 @@ const res = await page.evaluate(async (clipNames) => {
   }
   report.mats = [...mats];
   const inv = U.map((b) => bindInv.get(b) || b.matrixWorld.clone().invert());
+  // ---- shoulder weights: linear blend skinning with the auto-rig's sharp shoulder weights bulges the deltoid into a
+  // lump when the arm comes up to guard and creases it flat when raised. (1) The skin: within ~18 cm of each shoulder
+  // joint every body vertex takes the gaussian average (σ 3 cm, same-facing neighbours only: never across the armpit)
+  // of the weights around it, blended in from 18 cm to 10 cm. (2) The hoodie there takes the weights of the nearest
+  // skin point (cloth weight transfer), so its layers (shell, lining, hood) move together with the skin under them.
+  {
+    const body = parts.body;
+    const joints = ['LeftArm', 'RightArm'].map((n) => { const b = U.find((x) => x.name.replace(/^.*mixamorig[_:]?/, '') === n); return new THREE.Vector3().setFromMatrixPosition(inv[U.indexOf(b)].clone().invert()); });
+    const CELL = 4, SIG = 3, RAD = 7.5, R0 = 10, R1 = 18;
+    const grid = new Map(), key = (x, y, z) => `${Math.floor(x / CELL)},${Math.floor(y / CELL)},${Math.floor(z / CELL)}`;
+    const P = new THREE.Vector3(), Q = new THREE.Vector3(), N = new THREE.Vector3(), M = new THREE.Vector3();
+    const bp = body.attributes.position, bn = body.attributes.normal, bsi = body.attributes.skinIndex, bsw = body.attributes.skinWeight;
+    for (let i = 0; i < bp.count; i++) { P.fromBufferAttribute(bp, i); if (joints.every((j) => j.distanceTo(P) > R1 + 2 * RAD)) continue; const k = key(P.x, P.y, P.z); if (!grid.has(k)) grid.set(k, []); grid.get(k).push(i); }
+    const near = (cb) => { const cx = Math.floor(P.x / CELL), cy = Math.floor(P.y / CELL), cz = Math.floor(P.z / CELL);
+      for (let a = -2; a <= 2; a++) for (let b2 = -2; b2 <= 2; b2++) for (let c = -2; c <= 2; c++) { const L = grid.get(`${cx + a},${cy + b2},${cz + c}`); if (L) for (const j of L) cb(j); } };
+    const fall = () => { const dj = Math.min(...joints.map((j) => j.distanceTo(P))); return dj > R1 ? 0 : dj <= R0 ? 1 : 1 - (dj - R0) / (R1 - R0); };
+    const write = (si, sw, i, mix) => { const top = [...mix].sort((x, y) => y[1] - x[1]).slice(0, 4), sum = top.reduce((s2, x) => s2 + x[1], 0);
+      for (let q = 0; q < 4; q++) { si.setComponent(i, q, top[q] ? top[q][0] : 0); sw.setComponent(i, q, top[q] ? top[q][1] / sum : 0); } };
+    // (1) the skin, from the original weights (computed first, written after)
+    const newW = new Map();
+    for (let i = 0; i < bp.count; i++) {
+      P.fromBufferAttribute(bp, i); const blend = fall(); if (!blend) continue;
+      N.fromBufferAttribute(bn, i);
+      const acc = new Map(); let tot = 0;
+      near((j) => { Q.fromBufferAttribute(bp, j); const d = Q.distanceTo(P); if (d > RAD) return; M.fromBufferAttribute(bn, j); if (M.dot(N) < 0.3) return;
+        const w = Math.exp(-(d * d) / (2 * SIG * SIG)); tot += w;
+        for (let q = 0; q < 4; q++) { const bw = bsw.getComponent(j, q); if (bw > 0) { const bi = bsi.getComponent(j, q); acc.set(bi, (acc.get(bi) || 0) + w * bw); } } });
+      if (tot <= 0) continue;
+      const mix = new Map(); for (const [bi, w] of acc) mix.set(bi, (w / tot) * blend);
+      for (let q = 0; q < 4; q++) { const bw = bsw.getComponent(i, q); if (bw > 0) { const bi = bsi.getComponent(i, q); mix.set(bi, (mix.get(bi) || 0) + bw * (1 - blend)); } }
+      newW.set(i, mix);
+    }
+    for (const [i, mix] of newW) write(bsi, bsw, i, mix);
+    // (2) the hoodie: the nearest skin point's weights
+    let cloth = 0;
+    for (const g of parts.clothes) {
+      const pa = g.attributes.position, si = g.attributes.skinIndex, sw = g.attributes.skinWeight;
+      for (let i = 0; i < pa.count; i++) {
+        P.fromBufferAttribute(pa, i); const blend = fall(); if (!blend) continue;
+        let bj = -1, bd = Infinity; near((j) => { Q.fromBufferAttribute(bp, j); const d = Q.distanceToSquared(P); if (d < bd) { bd = d; bj = j; } });
+        if (bj < 0 || bd > 12 * 12) continue;
+        const mix = new Map();
+        for (let q = 0; q < 4; q++) { const bw = bsw.getComponent(bj, q); if (bw > 0) mix.set(bsi.getComponent(bj, q), bw * blend); }
+        for (let q = 0; q < 4; q++) { const bw = sw.getComponent(i, q); if (bw > 0) { const bi = si.getComponent(i, q); mix.set(bi, (mix.get(bi) || 0) + bw * (1 - blend)); } }
+        write(si, sw, i, mix); cloth++;
+      }
+    }
+    report.shoulderSmoothed = { skin: newW.size, cloth };
+  }
   const skel = new THREE.Skeleton(U, inv);
   const mat = new THREE.MeshStandardMaterial({ name: 'Boxer', roughness: 0.8 });
   const ph = new THREE.DataTexture(new Uint8Array([255, 255, 255, 255]), 1, 1); ph.needsUpdate = true; mat.map = ph; // UVs are exported only with a map; replaced by the KTX2 in Node

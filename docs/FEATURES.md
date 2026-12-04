@@ -2,6 +2,24 @@
 
 Each item moves through four statuses: **planned → implemented → desktop-tested → device-verified**. Anything that depends on a LIKELY or UNRELIABLE browser API is not done until it is device-verified on the Quest 3. Phases are defined in [PLAN.md](PLAN.md) §12.
 
+## b0.4: he fights back (sound, physical flinch, real defence, pressure, walls, shoulders)
+
+| Item | Status | Notes |
+|---|---|---|
+| Sounds, synthesised at load (no files, no decode in play): glove on face / body / guard, his footsteps, punch whoosh, exhale on each punch, grunts when hurt, the fall, being hit (you) | desktop-tested | Node (finite, unclipped, deterministic) + e2e (all banks, plays, none missing) |
+| Flinch physics on top of the mocap: each blow's momentum (reduced mass of glove and the struck part) spins the struck chain (head-neck-spine, or the guard arm) on spring-damped joints and shoves his body; hard shots buckle his knees; dazed he is looser; light blows no longer play a canned clip | desktop-tested | Node + e2e |
+| Defence by anticipation: he reads your glove's path, reacts after 0.14-0.24 s (slower dazed or tired), then slips, ducks, rolls, covers or steps back from body shots, chosen by the punch and where it passes, never the same move three times running; fast or close punches beat him | desktop-tested | Node |
+| Offence: steps in out of range, throws what reaches (jabs, crosses, hooks, uppercuts, combos, body shots), counters after a slip, more when you are hurt or backing off, less when he is tired; his punches find your height | desktop-tested | e2e |
+| His fists hit you: head and torso, or blocked on your gloves; red vignette, haptics on both hands, the hit sound | desktop-tested | e2e |
+| Walls and furniture stop him (the scan's mesh at knee and chest height; he slides along them); never inside your body (0.42 m); moves up to 1.5 m from his spot | desktop-tested | e2e |
+| Shoulders: smoothed skin weights round the shoulder joint, the hoodie takes the body's weights (no crease or poke-through when the arm lifts) | desktop-tested | headless render |
+
+### Ask in the headset (keep it short)
+- Does he slip / duck / block varied moves, and do your faster punches still land?
+- Does he press you and throw punches that hit you (red flash, buzz, sound)?
+- Do hits sound right, and do his head and body give with the punch?
+- Does he stop at walls? Do the shoulders look natural?
+
 ## b0.3: one button, and the boxer's fixed ring
 
 | Item | Status | Notes |

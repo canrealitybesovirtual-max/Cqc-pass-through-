@@ -31,7 +31,7 @@ const KD_BODY = { clip: 'Livershot_Knockdown', down: 1.15, knee: 0.95, rise: 1 }
 const LEAD = 0.13;
 
 /** @typedef {import('./GoreData.js').ClipMeta} ClipMeta */
-/** @typedef {'guard'|'react'|'pending'|'falling'|'down'|'rising'|'out'} RState */
+/** @typedef {'guard'|'react'|'attack'|'evade'|'step'|'pending'|'falling'|'down'|'rising'|'out'} RState */
 
 /** Every clip name Reaction can ask for (for warm-up and asserting the bake). */
 export function reactionClips() {
@@ -101,8 +101,12 @@ export class Reaction {
       return;
     }
     if (this.state === 'pending') return; // already going down
-    if (d.react === 'block') return this.react(this.pick('block', dx, dy, dz), 0.1);
-    const tier = d.react === 'light' ? 'light' : d.react === 'medium' ? 'medium' : 'heavy';
+    // b0.4: the flinch springs carry light blows and most blows on the guard (no canned clip: the size and direction
+    // follow the punch); a hard shot on the guard rocks him into a cover; light blows do not stop his own punches
+    if (d.react === 'block') { if (d.severity > 0.55 && this.state !== 'attack') this.react(this.pick('block', dx, dy, dz), 0.1); return; }
+    if (d.react === 'light') return;
+    if (d.react === 'medium' && this.state === 'attack' && this.t > 0.25 && this.rand() < 0.5) return; // he trades through it
+    const tier = d.react === 'medium' ? 'medium' : 'heavy';
     if (d.head) this.react(this.pick(`head_${tier}`, dx, dy, dz), tier === 'light' ? 0.09 : 0.07);
     else this.react(this.pick(tier === 'heavy' || d.react === 'winded' ? 'body_heavy' : 'body_light', dx, dy, dz), 0.08);
   }
@@ -124,7 +128,29 @@ export class Reaction {
   step(clip) {
     if (this.state !== 'guard' || !this.meta[clip]) return;
     this.play(clip, 0, 0.25, false);
-    this.state = 'react';
+    this.state = 'step';
+  }
+
+  /**
+   * His punch (from his guard, or a counter out of a slip).
+   * @param {string} clip @param {number} [offset] @param {number} [ts]
+   */
+  attack(clip, offset = 0, ts = 1) {
+    if (!this.meta[clip] || !(this.state === 'guard' || this.state === 'evade' || this.state === 'step')) return false;
+    this.play(clip, offset, 0.12, false, ts);
+    this.state = 'attack';
+    return true;
+  }
+
+  /**
+   * A defensive move (slip, duck, roll, lean, cover, step out), started at `offset` into the clip.
+   * @param {string} clip @param {number} [offset] @param {number} [ts]
+   */
+  evade(clip, offset = 0, ts = 1) {
+    if (!this.meta[clip] || !(this.state === 'guard' || this.state === 'attack' || this.state === 'step')) return false;
+    this.play(clip, offset, 0.08, false, ts);
+    this.state = 'evade';
+    return true;
   }
 
   /**
@@ -144,8 +170,15 @@ export class Reaction {
         this.timeScale = this.clip === DAZED ? 0.7 + 0.3 * dazed : 1;
         break;
       }
-      case 'react':
-        if (this.t >= this.meta[this.clip].dur - 0.25) { this.state = 'guard'; this.play(dazed > 0.5 ? DAZED : GUARD[0], 0, 0.3, true); }
+      case 'react': case 'attack': case 'evade': case 'step':
+      {
+        // back to the guard: a slip once the head has come back, a punch once its last hand is home (the mocap's
+        // long wind-downs would leave him standing), the rest at their end
+        const m = this.meta[this.clip];
+        const end = this.state === 'evade' ? Math.min(m.dur - 0.15, m.headPeakT + 0.45)
+          : this.state === 'attack' ? Math.min(m.dur - 0.25, Math.max(m.reachLT ?? 0, m.reachRT ?? 0) + 0.45) : m.dur - 0.25;
+        if (this.t >= end) { this.state = 'guard'; this.play(dazed > 0.5 ? DAZED : GUARD[0], 0, 0.35, true); }
+      }
         break;
       case 'pending':
         if ((this.pendingT -= dt) <= 0) { this.knockdowns++; this.kd = KD_BODY; this.goDown(); }

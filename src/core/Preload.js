@@ -1,6 +1,16 @@
 // @ts-check
 import { Assets } from './Assets.js';
-import { AudioEngine } from '../audio/AudioEngine.js';
+import { AudioEngine, soundCfg } from '../audio/AudioEngine.js';
+import { synthAll } from '../boxing/SoundSynth.js';
+
+/** The fight's sounds: [steal priority, gain, ref m, rolloff, reverb send, rate jitter, HRTF]. Levels are first estimates. */
+const BOX_SOUNDS = Object.freeze({
+  box_face: soundCfg(3, 1.0, 1, 1, 0.12, 0.06, true), box_body: soundCfg(3, 0.95, 1, 1, 0.12, 0.06, true),
+  box_guard: soundCfg(3, 0.7, 1, 1, 0.1, 0.07, true), box_whoosh: soundCfg(2, 0.3, 1, 1, 0.04, 0.08, true),
+  box_exhale: soundCfg(2, 0.28, 1, 1, 0.06, 0.06, true), box_step: soundCfg(1, 0.22, 1, 1, 0.08, 0.1, true),
+  box_grunt: soundCfg(2, 0.42, 1, 1, 0.1, 0.05, true), box_fall: soundCfg(3, 0.95, 1, 1, 0.15, 0.04, true),
+  box_hit_me: soundCfg(4, 0.9, 1, 1, 0.05, 0.05, false),
+});
 import { warmUp } from './Warmup.js';
 
 /**
@@ -118,9 +128,16 @@ async function run(o) {
 
     stage = 'audio';
     t = clock();
-    const audio = o.audio || new AudioEngine();
+    const audio = o.audio || new AudioEngine({ sounds: BOX_SOUNDS });
     try {
-      await audio.decodeAll(assets.sounds, (f, key) => report(SHARES.assets + f * SHARES.audio, `sound ${key}`));
+      // b0.4: the fight's sounds are synthesised here (no files, nothing to decode), handed over as AudioBuffers
+      const ac = audio.ensureContext(), sounds = { ...assets.sounds };
+      if (ac && typeof AudioBuffer === 'function') {
+        for (const [key, list] of Object.entries(synthAll(ac.sampleRate))) {
+          sounds[key] = list.map((pcm) => { const b = new AudioBuffer({ length: pcm.length, sampleRate: ac.sampleRate, numberOfChannels: 1 }); b.copyToChannel(pcm, 0); return b; });
+        }
+      }
+      await audio.decodeAll(sounds, (f, key) => report(SHARES.assets + f * SHARES.audio, `sound ${key}`));
     } catch (e) {
       P.warnings.push(`audio decode: ${msg(e)}`);
     }
