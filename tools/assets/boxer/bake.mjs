@@ -91,7 +91,10 @@ const res = await page.evaluate(async (clipNames) => {
   if (names.size !== allBones.length) throw new Error('duplicate bone names after cleanup');
   const hips = allBones.find((b) => b.name === 'mixamorigHips');
   report.bones = allBones.length; report.morphs = Object.keys(body.morphTargetDictionary || {}).length; report.hipsY = hips.position.y; report.clips = [];
-  ch.name = 'BoxerRoot'; ch.scale.setScalar(0.01); // centimetres -> metres
+  ch.name = 'BoxerRoot';
+  { const bb = new THREE.Box3(); ch.updateMatrixWorld(true); ch.traverse((o) => { if (o.isSkinnedMesh) bb.union(new THREE.Box3().setFromBufferAttribute(o.geometry.attributes.position)); }); report.srcHeight = bb.max.y - bb.min.y; } // bind-pose geometry (cm)
+  const S = 1.75 / (report.srcHeight / 100); // the player's height (1.75 m), shoes and hair included
+  ch.scale.setScalar(0.01 * S); ch.updateMatrixWorld(true); // centimetres -> metres, scaled to 1.75 m
   const anims = [];
   for (const n of clipNames) {
     const a = await L.loadAsync(`/assets/src/mixamo/${n}.fbx`);
@@ -108,6 +111,99 @@ const res = await page.evaluate(async (clipNames) => {
     report.clips.push({ n, dur: +c.duration.toFixed(2), tracks: c.tracks.length, unmatched: bad.length, k: +k.toFixed(3) });
     anims.push(c);
   }
+
+  // ---- generated clips: built from the mocap (pose a source frame, adjust, keep feet planted with leg IK) ----
+  const rest = allBones.map((b) => [b.position.clone(), b.quaternion.clone(), b.scale.clone()]);
+  const B = new Map(allBones.map((b) => [b.name, b]));
+  const bn = (n) => B.get('mixamorig' + n);
+  const clipBy = (n) => anims.find((c) => c.name === n);
+  const mixer = new THREE.AnimationMixer(ch);
+  const pose = (clip, t) => { mixer.stopAllAction(); const a = mixer.clipAction(clip); a.play(); a.time = Math.max(0, Math.min(t, clip.duration - 1e-4)); mixer.update(0); ch.updateMatrixWorld(true); };
+  const V = () => new THREE.Vector3(), Q = () => new THREE.Quaternion();
+  const _p = Q(), _d = Q();
+  const rotW = (b, axis, ang) => { if (!ang) return; b.parent.getWorldQuaternion(_p); _d.setFromAxisAngle(axis, ang); const inv = _p.clone().invert(); b.quaternion.premultiply(inv.multiply(_d).multiply(_p)); b.updateMatrixWorld(true); };
+  const X = new THREE.Vector3(1, 0, 0), Y = new THREE.Vector3(0, 1, 0), Z = new THREE.Vector3(0, 0, 1);
+  const D = Math.PI / 180;
+  const sstep = (a, b, x) => { const t = Math.min(1, Math.max(0, (x - a) / (b - a))); return t * t * (3 - 2 * t); };
+  const legs = [['LeftUpLeg', 'LeftLeg', 'LeftFoot'], ['RightUpLeg', 'RightLeg', 'RightFoot']].map((l) => l.map(bn));
+  const plant = () => legs.map(([, , f]) => ({ p: f.getWorldPosition(V()), q: f.getWorldQuaternion(Q()) }));
+  const legIK = (saved) => legs.forEach(([up, lo, ft], i) => {
+    const tgt = saved[i].p;
+    for (let it = 0; it < 2; it++) {
+      const a = up.getWorldPosition(V()), b = lo.getWorldPosition(V()), c = ft.getWorldPosition(V());
+      const lab = a.distanceTo(b), lbc = b.distanceTo(c);
+      const lat = Math.min(lab + lbc - 1e-4, Math.max(Math.abs(lab - lbc) + 1e-4, a.distanceTo(tgt)));
+      const ba = a.clone().sub(b), bc = c.clone().sub(b);
+      const n = ba.clone().cross(bc); if (n.lengthSq() < 1e-12) n.set(1, 0, 0); n.normalize();
+      rotW(lo, n, Math.acos(Math.min(1, Math.max(-1, (lab * lab + lbc * lbc - lat * lat) / (2 * lab * lbc)))) - ba.angleTo(bc));
+      const c2 = ft.getWorldPosition(V()), v1 = c2.sub(a), v2 = tgt.clone().sub(a);
+      const ax = v1.clone().cross(v2); if (ax.lengthSq() > 1e-12) rotW(up, ax.normalize(), v1.angleTo(v2));
+    }
+    ft.parent.getWorldQuaternion(_p); ft.quaternion.copy(_p.invert().multiply(saved[i].q)); ft.updateMatrixWorld(true);
+  });
+  const k = 1 / (0.01 * S); // metres -> hips-local units
+  const moveHips = (dx, dy, dz) => { hips.position.x += dx * k; hips.position.y += dy * k; hips.position.z += dz * k; hips.updateMatrixWorld(true); };
+  // mirror the upper body (spine up + both arms) of the current pose: rear-hand versions of lead-hand punches, same stance
+  const upperC = ['Spine', 'Spine1', 'Spine2', 'Neck', 'Head'].map(bn);
+  const sideNames = allBones.map((b) => b.name).filter((n) => /mixamorigLeft(Shoulder|Arm|ForeArm|Hand)/.test(n));
+  const mq = (q) => q.set(q.x, -q.y, -q.z, q.w);
+  const mirrorUpper = () => {
+    for (const b of upperC) mq(b.quaternion);
+    for (const ln of sideNames) { const l = B.get(ln), r = B.get(ln.replace('Left', 'Right')); if (!r) continue; const t = l.quaternion.clone(); l.quaternion.copy(mq(r.quaternion.clone())); r.quaternion.copy(mq(t)); }
+    ch.updateMatrixWorld(true);
+  };
+  const FPS = 30;
+  const record = (name, dur, fn) => {
+    const n = Math.round(dur * FPS) + 1, times = new Float32Array(n), qv = allBones.map(() => new Float32Array(n * 4)), hp = new Float32Array(n * 3);
+    for (let i = 0; i < n; i++) { const t = i / FPS; fn(t); times[i] = t; allBones.forEach((b, j) => b.quaternion.toArray(qv[j], i * 4)); hips.position.toArray(hp, i * 3); }
+    const tracks = allBones.map((b, j) => new THREE.QuaternionKeyframeTrack(b.name + '.quaternion', times, qv[j]));
+    tracks.push(new THREE.VectorKeyframeTrack('mixamorigHips.position', times, hp));
+    const c = new THREE.AnimationClip(name, dur, tracks); anims.push(c); report.generated.push(name + ' ' + dur.toFixed(2) + 's'); return c;
+  };
+  report.generated = [];
+  const idle = clipBy('Idle'), loopT = (t) => t % idle.duration;
+  const withPlant = (clip, t, adjust) => { pose(clip, t); const sv = plant(); adjust(); legIK(sv); };
+  // Duck: drop ~16 cm and fold forward, back up (0.8 s)
+  record('Gen_Duck', 0.8, (t) => withPlant(idle, loopT(t), () => { const e = Math.sin(Math.PI * t / 0.8); moveHips(0, -0.16 * e, -0.03 * e); rotW(bn('Spine'), X, 14 * D * e); rotW(bn('Spine1'), X, 8 * D * e); }));
+  // Slips: lean the head off the centre line (0.5 s)
+  for (const [nm, sgn] of [['Gen_Slip_Left', 1], ['Gen_Slip_Right', -1]]) record(nm, 0.5, (t) => withPlant(idle, loopT(t), () => {
+    const e = Math.sin(Math.PI * t / 0.5); moveHips(0.05 * sgn * e, -0.05 * e, 0);
+    rotW(bn('Spine'), Z, -sgn * 9 * D * e); rotW(bn('Spine1'), Z, -sgn * 9 * D * e); rotW(bn('Spine2'), X, 6 * D * e); rotW(bn('Head'), Z, sgn * 6 * D * e); }));
+  // Bob and weave: dip under a hook in a U, right to left (1.0 s)
+  record('Gen_Bob_Weave', 1.0, (t) => withPlant(idle, loopT(t), () => {
+    const d = Math.sin(Math.PI * t), lat = Math.sin(2 * Math.PI * t); moveHips(-0.1 * lat, -0.18 * d, 0);
+    rotW(bn('Spine'), X, 12 * D * d); rotW(bn('Spine'), Z, 10 * D * lat); rotW(bn('Spine1'), Z, 8 * D * lat); }));
+  // Body shots: the jab-cross thrown from a level change (knees bent ~14 cm, chest over the lead knee)
+  { const jc = clipBy('Jab_Cross'); record('Gen_Body_Jab_Cross', jc.duration, (t) => withPlant(jc, t, () => {
+    const e = sstep(0, 0.2, t) * (1 - sstep(jc.duration - 0.3, jc.duration, t)); moveHips(0, -0.14 * e, 0); rotW(bn('Spine'), X, 12 * D * e); rotW(bn('Spine1'), X, 6 * D * e); })); }
+  // Rear-hand versions (cross from the lead jab, rear hook from the lead hook) by mirroring the upper body only
+  for (const [src, nm] of [['Lead_Jab', 'Gen_Cross'], ['Hook', 'Gen_Hook_Rear'], ['Hook_2', 'Gen_Hook_2_Rear']]) { const c = clipBy(src); if (c) record(nm, c.duration, (t) => { pose(c, t); mirrorUpper(); }); }
+  // Uppercuts: the hook's arc turned from horizontal to vertical at the shoulder, with a dip before the drive
+  const handPath = (clip, side) => { let mx = 0; const h = bn(side + 'Hand'); pose(clip, 0); const p0 = h.getWorldPosition(V()); for (let t = 0; t < clip.duration; t += 0.05) { pose(clip, t); mx = Math.max(mx, h.getWorldPosition(V()).distanceTo(p0)); } return mx; };
+  for (const [src, nm, mir] of [['Hook', 'Gen_Uppercut', false], ['Hook', 'Gen_Uppercut_Rear', true]]) { const c = clipBy(src); if (!c) continue;
+    const side = handPath(c, 'Left') > handPath(c, 'Right') ? (mir ? 'Right' : 'Left') : (mir ? 'Left' : 'Right');
+    record(nm, c.duration, (t) => withPlant(c, t, () => { if (mir) mirrorUpper();
+      const e = Math.sin(Math.PI * Math.min(1, t / c.duration)); const sg = side === 'Left' ? 1 : -1;
+      rotW(bn(side + 'Arm'), Z, sg * 70 * D * e); rotW(bn(side + 'ForeArm'), X, -15 * D * e);
+      const dip = Math.sin(Math.PI * Math.min(1, t / (0.45 * c.duration))); moveHips(0, -0.07 * dip, 0); rotW(bn('Spine'), Z, -sg * 6 * D * dip); })); }
+  // Dazed: loose sway on the idle (3 s loop)
+  record('Gen_Dazed', 3.0, (t) => withPlant(idle, loopT(t), () => { const w = 2 * Math.PI * t / 3;
+    moveHips(0.04 * Math.sin(w), -0.03 + 0.02 * Math.sin(2 * w), 0.02 * Math.cos(w)); rotW(bn('Spine'), Z, 5 * D * Math.sin(w + 0.6)); rotW(bn('Spine1'), X, 4 * D * Math.cos(w)); rotW(bn('Head'), Z, 9 * D * Math.sin(w + 1.2)); rotW(bn('Head'), X, 6 * D * (0.5 + 0.5 * Math.sin(2 * w))); }));
+  // Getting up: the liver-shot knockdown played back from the floor, 40% slower
+  { const kd = clipBy('Livershot_Knockdown'); if (kd) record('Gen_Get_Up', kd.duration * 1.4, (t) => pose(kd, kd.duration - t / 1.4)); }
+  mixer.stopAllAction();
+  // ---- floor: nothing may go below the floor in any frame; the lowest point of each clip touches it ----
+  const meshes = []; ch.traverse((o) => { if (o.isSkinnedMesh) meshes.push(o); });
+  const vv = V(); report.floor = [];
+  const minY = () => { let m = Infinity; for (const sm of meshes) { const pa = sm.geometry.attributes.position; for (let i = 0; i < pa.count; i += 5) { sm.getVertexPosition(i, vv); vv.applyMatrix4(sm.matrixWorld); if (vv.y < m) m = vv.y; } } return m; };
+  for (const c of anims) {
+    let lo = Infinity; for (let t = 0; t <= c.duration; t += Math.max(0.05, c.duration / 24)) { pose(c, t); lo = Math.min(lo, minY()); }
+    const tr = c.tracks.find((x) => x.name === 'mixamorigHips.position');
+    for (let i = 1; i < tr.values.length; i += 3) tr.values[i] -= lo * k;
+    report.floor.push(c.name + ' ' + (lo * 100).toFixed(1) + 'cm');
+  }
+  mixer.stopAllAction(); mixer.uncacheRoot(ch);
+  allBones.forEach((b, i) => { b.position.copy(rest[i][0]); b.quaternion.copy(rest[i][1]); b.scale.copy(rest[i][2]); }); ch.updateMatrixWorld(true);
   const glb = await new GLTFExporter().parseAsync(ch, { binary: true, animations: anims, onlyVisible: false });
   const u8 = new Uint8Array(glb); let s = ''; for (let i = 0; i < u8.length; i += 0x8000) s += String.fromCharCode.apply(null, u8.subarray(i, i + 0x8000));
   return { report, b64: btoa(s) };
@@ -115,6 +211,9 @@ const res = await page.evaluate(async (clipNames) => {
 await browser.close(); srv.close();
 console.log(`${res.report.bones} bones, ${res.report.morphs} morphs, ${res.report.clips.length} clips, bind error ${res.report.maxBindErr.toExponential(1)}`);
 console.log('meshes:', res.report.meshes.join(' | '));
+console.log(`source height ${res.report.srcHeight.toFixed(1)} cm -> 175 cm`);
+console.log('generated:', res.report.generated.join(', '));
+console.log('lowest point per clip before the floor fix:', res.report.floor.join(', '));
 console.log('materials:', res.report.mats.join(' | '));
 for (const c of res.report.clips) if (c.unmatched) console.log('  unmatched tracks in', c.n, c.unmatched);
 
