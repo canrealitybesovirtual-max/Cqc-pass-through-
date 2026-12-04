@@ -4,7 +4,7 @@
  * boxer's hitboxes. Pure; allocation-free per frame.
  *
  * - A hit needs the glove to arrive from clear air: after a contact the glove is locked until it has backed off the
- *   struck capsule (no scoring by pushing a glove through a body, and a glove resting on the guard never hits).
+ *   struck surface (face / torso) or capsule (limbs) (no scoring by pushing a glove through a body, and a glove resting on the guard never hits).
  * - Impact speed is the approach speed along the surface normal, relative to the moving body (m/s). Below
  *   `MIN_SPEED` a contact is a touch, not a blow, and the glove itself must be driving in (≥ half that): his guard
  *   or head moving into a held glove is not a punch.
@@ -97,7 +97,7 @@ export class Strike {
     const g = this.gloves[hand], hb = this.hb;
     if (!g.has || !hb.has) return null;
     if (g.lock >= 0) {
-      if (hb.gap(g.lock, g.p[0], g.p[1], g.p[2], GLOVE_R) < RELEASE) return null;
+      if (hb.contactGap(g.lock, g.p[0], g.p[1], g.p[2], GLOVE_R) < RELEASE) return null;
       g.lock = -1;
     }
     // anything the glove already rests in or on is not a new contact

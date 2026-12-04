@@ -831,7 +831,8 @@ export class PlayKit {
     if (!(Rh && Rh.a)) this.aHeldS = 0;
     else if (this.aHeldS >= 0 && (this.aHeldS += dt) >= MOVE_HOLD_S) {
       this.aHeldS = -1; // once per hold
-      if (this.boxerPlaced) { this.boxerPlaced = false; this.boxerKeep = true; }
+      // he keeps his damage, unless he is out (three knockdowns): then a fresh fight
+      if (this.boxerPlaced) { this.boxerPlaced = false; this.boxerKeep = B.reaction.state !== 'out'; }
     }
     if (!this.boxerPlaced) { this.placeBoxer(this.boxerKeep); this.boxerKeep = false; if (!this.boxerPlaced) return; }
     B.update(dt, t / 1000, this.ctx.input, P, this.world);
@@ -863,6 +864,11 @@ export class PlayKit {
       }
     }
     }
+    // nowhere clear (a cramped spot): 0.85 m straight ahead anyway, rather than searching again every frame
+    const x = hx + Math.sin(f) * 0.85, z = hz + Math.cos(f) * 0.85;
+    B.place(x, P.floorY, z, Math.atan2(hx - x, hz - z), keep);
+    this.boxerPlaced = true;
+    if (this.rec && this.rec.play) this.rec.play.boxerAt = { x: r3(x), z: r3(z), d: 0.85, a: 0, ring: false, cramped: true };
   }
 
   /**

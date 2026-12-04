@@ -177,8 +177,27 @@ export class Hitboxes {
   /** Bit mask of the capsules within `margin` of a glove sphere at p (contact that must clear before a new hit). */
   touching(px, py, pz, rg, margin) {
     let m = 0;
-    for (let i = 0; i < this.n; i++) if (this.gap(i, px, py, pz, rg) < margin) m |= 1 << i;
+    // surface-solved capsules are not skipped: their sweep rejects a start already on the skin by itself
+    for (let i = 0; i < this.n; i++) if (this.s1[i] <= this.s0[i] && this.gap(i, px, py, pz, rg) < margin) m |= 1 << i;
     return m;
+  }
+
+  /**
+   * The glove's clearance from what it touches on capsule i: the baked surface where it is solved there, else the
+   * capsule (m; negative = inside).
+   */
+  contactGap(i, px, py, pz, rg) {
+    if (this.s1[i] <= this.s0[i] || !this.jw) return this.gap(i, px, py, pz, rg);
+    const P = /** @type {Float32Array} */ (this.surf), M = this.jw[this.joint[i]];
+    const s2 = M[0] * M[0] + M[1] * M[1] + M[2] * M[2], k = 1 / s2;
+    const qx = px - M[12], qy = py - M[13], qz = pz - M[14];
+    const lx = (M[0] * qx + M[1] * qy + M[2] * qz) * k, ly = (M[4] * qx + M[5] * qy + M[6] * qz) * k, lz = (M[8] * qx + M[9] * qy + M[10] * qz) * k;
+    let best = Infinity;
+    for (let j = this.s0[i], o = j * 8; j < this.s1[i]; j++, o += 8) {
+      const dx = lx - P[o], dy = ly - P[o + 1], dz = lz - P[o + 2], d = dx * dx + dy * dy + dz * dz;
+      if (d < best) best = d;
+    }
+    return Math.sqrt(best * s2) - rg;
   }
 
   /**

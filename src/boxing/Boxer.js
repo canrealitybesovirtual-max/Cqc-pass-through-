@@ -128,6 +128,8 @@ export class Boxer {
     };
     // the swelling's reach (≈ 1.2 cm at full) in the meshes' local units
     this.root.updateMatrixWorld(true);
+    /** Root travel is in the hips' parent's units (the rig's cm): its scale within the root, to metres. */
+    this.rmScale = /** @type {THREE.Object3D} */ (this.hips.parent).matrixWorld.getMaxScaleOnAxis() / this.root.matrixWorld.getMaxScaleOnAxis();
     this.gore.setSwellScale(0.012 / this.body.matrixWorld.getMaxScaleOnAxis());
     // bind-pose sizes: units per metre for stamps
     this.bindPerM = 1;
@@ -259,7 +261,7 @@ export class Boxer {
     this.mixer.update(dt);
     this._v.set(0, 0, 0);
     for (let i = 0; i < this.actionList.length; i++) this.travel(this.actionList[i]);
-    const s = root.scale.x, c = Math.cos(this.yaw), sn = Math.sin(this.yaw);
+    const s = root.scale.x * this.rmScale, c = Math.cos(this.yaw), sn = Math.sin(this.yaw);
     root.position.x += (this._v.x * c + this._v.z * sn) * s;
     root.position.z += (-this._v.x * sn + this._v.z * c) * s;
     // he stays in his ring, on its floor (the house's floor height under him can be a rug edge or a scan error)

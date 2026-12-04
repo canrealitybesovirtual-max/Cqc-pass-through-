@@ -194,3 +194,28 @@ test('Face: blinks, flinches on a blow, a swollen eye closes', () => {
   for (let t = 0; t < 3; t += 1 / 72) f.update(1 / 72, { ...s, swellL: 1.2 }, inf);
   assert.ok(inf[dict.Blink_L] > 0.9 && inf[dict.Blink_R] < 0.5);
 });
+
+test('Hitboxes (surface): a glove inside the head capsule but off the face is not "touching"; it lands on the face and releases off it', () => {
+  // a fat capsule (r 20 cm) around a "face": surface points on a 10 cm sphere (joint units = cm, matrix scale 0.01)
+  const pts = [];
+  for (let i = 0; i < 400; i++) {
+    const u = (i + 0.5) / 400, th = Math.acos(1 - 2 * u), ph = i * 2.39996;
+    const nx = Math.sin(th) * Math.cos(ph), ny = Math.cos(th), nz = Math.sin(th) * Math.sin(ph);
+    pts.push(nx * 10, 50 + ny * 10, nz * 10, nx, ny, nz, 0, 0);
+  }
+  const hb = new Hitboxes([{ name: 'head_a', joint: 0, a: [0, 50, 0], b: [0, 50.01, 0], r: 20 }], { samples: new Float32Array(pts), ranges: [[0, 400]] });
+  hb.update([mat(0.01, 0, 0, 0)], 1 / 72);
+  const st = new Strike(hb), dt = 1 / 72, g = (x) => mat(1, x, 0.5, 0);
+  const start = 0.1 + GLOVE_R + 0.03; // 3 cm off the face, inside the 20 cm capsule
+  assert.ok(hb.gap(0, start, 0.5, 0, GLOVE_R) < 0, 'starts inside the capsule');
+  assert.equal(hb.touching(start, 0.5, 0, GLOVE_R, 0), 0, 'surface-solved capsules are never skipped');
+  st.gloves[1].track(g(start), dt);
+  st.gloves[1].track(g(start - 0.06), dt); // a short 4 m/s shot from close range
+  const b = st.test(1, 1, 0);
+  assert.ok(b, 'the close shot lands');
+  assert.ok(Math.abs(Math.hypot(b.x, b.y - 0.5, b.z) - 0.1) < 0.005, 'on the face surface');
+  // locked until 3 cm off the face (not off the fat capsule)
+  st.gloves[1].track(g(0.1 + GLOVE_R + 0.01), dt); assert.equal(st.test(1, 1, 0), null);
+  st.gloves[1].track(g(0.1 + GLOVE_R + 0.045), dt); assert.equal(st.test(1, 1, 0), null);
+  assert.equal(st.gloves[1].lock, -1, 'released 4.5 cm off the face, still inside the capsule');
+});
