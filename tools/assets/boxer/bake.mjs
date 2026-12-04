@@ -17,6 +17,8 @@ import { weld, compactPrimitive, resample, prune, dedup, quantize, meshopt } fro
 import { MeshoptSimplifier, MeshoptEncoder } from 'meshoptimizer';
 import sharp from 'sharp';
 import { encodeToKTX2 } from 'ktx2-encoder';
+import { encodeKTX2 } from '../lib/textures.mjs';
+import { MeshBVH } from '../../../src/world/MeshBVH.js';
 
 const { chromium } = createRequire(import.meta.url)('playwright');
 const here = dirname(fileURLToPath(import.meta.url));
@@ -139,14 +141,93 @@ for (const mesh of doc.getRoot().listMeshes()) for (const prim of mesh.listPrimi
   T0 += tris; T1 += sIdx.length / 3; B0 += back; maxErr = Math.max(maxErr, err);
   console.log(`  ${mesh.getName() || doc.getRoot().listNodes().find((n) => n.getMesh() === mesh)?.getName()}: ${tris} -> ${sIdx.length / 3} tris (back ${back}), ${nv} -> ${prim.getAttribute('POSITION').getCount()} verts, ${prim.listTargets().length} morphs`);
 }
+// ---- cheap realism, baked (no runtime cost beyond one ORM and one normal map) ----
+// 1. Vertex ambient occlusion (COLOR_0, multiplies base colour): creases, eye sockets, under the chin, between
+//    clothing layers. Ray-traced in the bind pose against both meshes.
+{
+  const prims = doc.getRoot().listMeshes().flatMap((m) => m.listPrimitives());
+  const P = [], I = []; let base = 0;
+  for (const pr of prims) { const pa = pr.getAttribute('POSITION').getArray(); P.push(pa); const ia = pr.getIndices().getArray(); I.push(Uint32Array.from(ia, (x) => x + base)); base += pa.length / 3; }
+  const allP = new Float32Array(base * 3); let o = 0; for (const pa of P) { allP.set(pa, o); o += pa.length; }
+  const allI = new Uint32Array(I.reduce((n, a) => n + a.length, 0)); o = 0; for (const ia of I) { allI.set(ia, o); o += ia.length; }
+  const bvh = new MeshBVH().build(allP, allI); const hit = {};
+  const RAYS = 48, MAX = 12; // cm
+  const dirs = []; for (let k = 0; k < RAYS; k++) { const u = (k + 0.5) / RAYS, phi = k * 2.399963; const r = Math.sqrt(u); dirs.push([r * Math.cos(phi), r * Math.sin(phi), Math.sqrt(1 - u)]); } // cosine-weighted
+  let sum = 0, cnt = 0;
+  for (const pr of prims) {
+    const pa = pr.getAttribute('POSITION').getArray(), na = pr.getAttribute('NORMAL').getArray(), nv = pa.length / 3;
+    const col = new Uint8Array(nv * 4);
+    for (let i = 0; i < nv; i++) {
+      const nx = na[i * 3], ny = na[i * 3 + 1], nz = na[i * 3 + 2];
+      const tx0 = Math.abs(nx) < 0.9 ? [0, -nz, ny] : [nz, 0, -nx]; const tl = Math.hypot(...tx0); const t = tx0.map((x) => x / tl);
+      const b = [ny * t[2] - nz * t[1], nz * t[0] - nx * t[2], nx * t[1] - ny * t[0]];
+      const ox = pa[i * 3] + nx * 0.08, oy = pa[i * 3 + 1] + ny * 0.08, oz = pa[i * 3 + 2] + nz * 0.08;
+      let occ = 0;
+      for (const [x, y, z] of dirs) {
+        const dx = t[0] * x + b[0] * y + nx * z, dy = t[1] * x + b[1] * y + ny * z, dz = t[2] * x + b[2] * y + nz * z;
+        if (bvh.raycast(ox, oy, oz, dx, dy, dz, MAX, hit)) occ += 1 - hit.dist / MAX;
+      }
+      const ao = Math.max(0.3, 1 - 1.1 * occ / RAYS);
+      const v = Math.round(255 * Math.pow(ao, 1.2)); col[i * 4] = col[i * 4 + 1] = col[i * 4 + 2] = v; col[i * 4 + 3] = 255;
+      sum += ao; cnt++;
+    }
+    pr.setAttribute('COLOR_0', doc.createAccessor().setType('VEC4').setArray(col).setNormalized(true).setBuffer(doc.getRoot().listBuffers()[0]));
+  }
+  console.log(`vertex AO: mean ${(sum / cnt).toFixed(2)} over ${cnt} verts`);
+}
+// 2. Roughness (skin vs fabric vs eyes/lips) and 3. fine detail normals (fabric weave, skin pores) from the albedo.
+const SRC = join(repo, 'assets/src/character/MikeAlger_Texture.jpeg');
+{
+  const N = 1024;
+  const { data: px } = await sharp(readFileSync(SRC)).resize(N, N, { kernel: 'lanczos3' }).ensureAlpha().raw().toBuffer({ resolveWithObject: true });
+  const lum = new Float32Array(N * N), skin = new Float32Array(N * N), rough = new Uint8Array(N * N * 4), nrmTex = new Uint8Array(N * N * 4);
+  for (let i = 0; i < N * N; i++) {
+    const r = px[i * 4] / 255, g = px[i * 4 + 1] / 255, b = px[i * 4 + 2] / 255;
+    lum[i] = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+    const mx = Math.max(r, g, b), mn = Math.min(r, g, b), sat = mx > 0 ? (mx - mn) / mx : 0;
+    let h = 0; if (mx > mn) { h = mx === r ? ((g - b) / (mx - mn)) % 6 : mx === g ? (b - r) / (mx - mn) + 2 : (r - g) / (mx - mn) + 4; h *= 60; if (h < 0) h += 360; }
+    skin[i] = (h < 45 || h > 345) && sat > 0.18 && sat < 0.75 && mx > 0.25 && r > g && g >= b * 0.85 ? 1 : 0;
+  }
+  // soften the skin mask (3x3 box twice)
+  for (let pass = 0; pass < 2; pass++) { const t = skin.slice(); for (let y = 1; y < N - 1; y++) for (let x = 1; x < N - 1; x++) { let s2 = 0; for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) s2 += t[(y + dy) * N + x + dx]; skin[y * N + x] = s2 / 9; } }
+  // high-pass height: luminance minus a 9x9 box blur (separable)
+  const blur = (src, R) => { const a = new Float32Array(N * N), out = new Float32Array(N * N);
+    for (let y = 0; y < N; y++) { let acc = 0; for (let x = -R; x <= R; x++) acc += src[y * N + Math.min(N - 1, Math.max(0, x))]; for (let x = 0; x < N; x++) { a[y * N + x] = acc / (2 * R + 1); acc += src[y * N + Math.min(N - 1, x + R + 1)] - src[y * N + Math.max(0, x - R)]; } }
+    for (let x = 0; x < N; x++) { let acc = 0; for (let y = -R; y <= R; y++) acc += a[Math.min(N - 1, Math.max(0, y)) * N + x]; for (let y = 0; y < N; y++) { out[y * N + x] = acc / (2 * R + 1); acc += a[Math.min(N - 1, y + R + 1) * N + x] - a[Math.max(0, y - R) * N + x]; } }
+    return out; };
+  const lo = blur(lum, 4); const hgt = new Float32Array(N * N); for (let i = 0; i < N * N; i++) hgt[i] = lum[i] - lo[i];
+  for (let y = 0; y < N; y++) for (let x = 0; x < N; x++) {
+    const i = y * N + x, sk = skin[i];
+    const r = px[i * 4] / 255, g = px[i * 4 + 1] / 255, b = px[i * 4 + 2] / 255, mx = Math.max(r, g, b), mn = Math.min(r, g, b);
+    const glossyWhite = mx > 0.8 && (mx - mn) < 0.08 ? 1 : 0;           // eye whites, teeth: wet
+    const lip = sk > 0.5 && r > 0.45 && r - g > 0.18 ? 1 : 0;           // lips: slightly wet
+    let ro = 0.9 * (1 - sk) + 0.52 * sk;                                 // fabric ~0.9, skin ~0.52 (oily sheen in key light)
+    ro = ro * (1 - lip) + 0.4 * lip; ro = Math.min(ro, glossyWhite ? 0.3 : 1);
+    ro += hgt[i] * 0.6;                                                  // micro variation
+    rough[i * 4] = 255; rough[i * 4 + 1] = Math.round(255 * Math.min(1, Math.max(0.2, ro))); rough[i * 4 + 2] = 0; rough[i * 4 + 3] = 255;
+    const strength = 6 * (1 - sk) + 2.5 * sk;                            // weave reads stronger than pores
+    const hx = hgt[y * N + Math.min(N - 1, x + 1)] - hgt[y * N + Math.max(0, x - 1)];
+    const hy = hgt[Math.min(N - 1, y + 1) * N + x] - hgt[Math.max(0, y - 1) * N + x];
+    let nx = -hx * strength, ny = hy * strength, nz = 1; const l = Math.hypot(nx, ny, nz); nx /= l; ny /= l; nz /= l;
+    nrmTex[i * 4] = Math.round((nx * 0.5 + 0.5) * 255); nrmTex[i * 4 + 1] = Math.round((ny * 0.5 + 0.5) * 255); nrmTex[i * 4 + 2] = Math.round((nz * 0.5 + 0.5) * 255); nrmTex[i * 4 + 3] = 255;
+  }
+  const cache = join(here, '.cache');
+  const ormK = await encodeKTX2({ data: rough, w: N, h: N }, 'data', cache);
+  const nrmK = await encodeKTX2({ data: nrmTex, w: N, h: N }, 'normal', cache);
+  const mat = doc.getRoot().listMaterials()[0];
+  mat.setRoughnessFactor(1).setMetallicFactor(0)
+    .setMetallicRoughnessTexture(doc.createTexture('Boxer_ORM').setImage(ormK).setMimeType('image/ktx2'))
+    .setNormalTexture(doc.createTexture('Boxer_Normal').setImage(nrmK).setMimeType('image/ktx2')).setNormalScale(1);
+  console.log(`roughness + detail normal maps ${N}x${N}: ${((ormK.length + nrmK.length) / 1e6).toFixed(2)} MB`);
+}
 // texture: full 2048 source in UASTC (sharpest Quest-compressible format) for the face and front.
-const { data, info } = await sharp(readFileSync(join(repo, 'assets/src/character/MikeAlger_Texture.jpeg'))).ensureAlpha().raw().toBuffer({ resolveWithObject: true });
+const { data, info } = await sharp(readFileSync(SRC)).ensureAlpha().raw().toBuffer({ resolveWithObject: true });
 const ktx = await encodeToKTX2(new Uint8Array(data.buffer, data.byteOffset, data.byteLength), {
   isUASTC: true, uastcLDRQualityLevel: 2, enableRDO: true, rdoQualityLevel: 1.0, needSupercompression: true, isPerceptual: true,
   isSetKTX2SRGBTransferFunc: true, generateMipmap: true, isKTX2File: true,
   imageDecoder: async () => ({ width: info.width, height: info.height, data: new Uint8Array(data.buffer, data.byteOffset, data.byteLength) }) });
 doc.createExtension(ALL_EXTENSIONS.find((E) => E.EXTENSION_NAME === 'KHR_texture_basisu')).setRequired(true);
-const tex = doc.getRoot().listTextures()[0];
+const tex = doc.getRoot().listMaterials()[0].getBaseColorTexture();
 tex.setImage(ktx).setMimeType('image/ktx2').setName('Boxer_BaseColor');
 await doc.transform(resample({ tolerance: 1e-4 }), dedup(), prune(), quantize(), meshopt({ encoder: MeshoptEncoder, level: 'medium' }));
 mkdirSync(dirname(OUT), { recursive: true });

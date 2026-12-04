@@ -25,10 +25,13 @@ const info = await p.evaluate(async () => {
   });
   let tris = 0; g.scene.traverse((o) => { if (o.isMesh) tris += o.geometry.index.count / 3; });
   const cam = new THREE.PerspectiveCamera(35, 1400 / 800, 0.1, 50); cam.position.set(0, 1.1, 6.5); cam.lookAt(0, 0.9, 0);
-  window.shot = (rot) => { figs.forEach((f) => (f.rotation.y = rot)); r.render(scene, cam); };
+  const close = new THREE.PerspectiveCamera(30, 1400 / 800, 0.05, 20);
+  window.shot = (rot, near) => { figs.forEach((f) => (f.rotation.y = rot)); const c = near ? close : cam;
+    if (near) { const h = figs[2].getObjectByName('mixamorigHead'); const p = new THREE.Vector3(); h.getWorldPosition(p); close.position.set(p.x + 0.25, p.y + 0.05, p.z + 0.9); close.lookAt(p.x, p.y - 0.1, p.z); }
+    r.render(scene, c); };
   const box = new THREE.Box3().setFromObject(figs[0]);
   return { clips: g.animations.length, tris, height: +(box.max.y - box.min.y).toFixed(3), minY: +box.min.y.toFixed(3), morphs: Object.keys(g.scene.getObjectByName('BoxerBody').morphTargetDictionary || {}).length };
 });
 console.log(JSON.stringify(info));
-for (const [n, rot] of [['front', 0], ['back', Math.PI]]) { await p.evaluate((x) => shot(x), rot); await p.screenshot({ path: `${OUT}/boxer-${n}.png` }); }
+for (const [n, rot, near] of [['front', 0], ['back', Math.PI], ['close', 0, 1]]) { await p.evaluate(([x, y]) => shot(x, y), [rot, near]); await p.screenshot({ path: `${OUT}/boxer-${n}.png` }); }
 await b.close(); srv.close();
