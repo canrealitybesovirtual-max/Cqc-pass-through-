@@ -8,7 +8,6 @@
  * Roam bake there, and `exportCore` copies what a query needs:
  * - nav grid arrays (the first `count` cells), its scalars;
  * - shape set boxes and flags (`count`), labels and floor / ceiling polygons;
- * - spawn candidates and the spawner's reset state;
  * - the Roam index (rooms, door graph, door fields, edge field in `nav.edge`);
  * - the layout, stats and build flags (meta);
  * - the mesh BVH, the occluder tiles and the static collider geometry
@@ -22,16 +21,12 @@
  * exported length (the same capacities: `coreConfig` → the worker).
  */
 
-/** [key, object path, property, length rule] — length: 'count' (nav cells), 'shapes', 'spawn', 'all', 'region', 'fields'. */
+/** [key, object path, property, length rule] — length: 'count' (nav cells), 'shapes', 'all', 'region', 'fields'. */
 const ARRAYS = /** @type {const} */ ([
   ['nav.flags', 'nav', 'flags', 'count'], ['nav.clr', 'nav', 'clr', 'count'], ['nav.region', 'nav', 'region', 'count'],
   ['nav.pathDist', 'nav', 'pathDist', 'count'], ['nav.doors', 'nav', 'doors', 'count'], ['nav.floorIdx', 'nav', 'floorIdx', 'count'],
   ['nav.room', 'nav', 'room', 'count'], ['nav.edge', 'nav', 'edge', 'count'], ['nav.reach', 'nav', 'reach', 'region'],
   ['shapes.box', 'shapes', 'box', 'shapes8'], ['shapes.flags', 'shapes', 'flags', 'shapes'],
-  ['spawn.x', 'spawner', 'x', 'spawn'], ['spawn.z', 'spawner', 'z', 'spawn'], ['spawn.cell', 'spawner', 'cell', 'spawn'],
-  ['spawn.room', 'spawner', 'room', 'spawn'], ['spawn.path', 'spawner', 'path', 'spawn'], ['spawn.door', 'spawner', 'door', 'spawn'],
-  ['spawn.pocket', 'spawner', 'pocket', 'spawn'], ['spawn.recent', 'spawner', 'recent', 'all'], ['spawn.finds', 'spawner', 'finds', 'all'],
-  ['spawn.log', 'spawner', 'log', 'all'], ['spawn.lastRooms', 'spawner', 'lastRooms', 'all'],
   ['roam.roomCells', 'roamIndex', 'roomCells', 'all'], ['roam.roomCx', 'roamIndex', 'roomCx', 'all'], ['roam.roomCz', 'roamIndex', 'roomCz', 'all'],
   ['roam.roomFlags', 'roamIndex', 'roomFlags', 'all'], ['roam.doorX', 'roamIndex', 'doorX', 'all'], ['roam.doorZ', 'roamIndex', 'doorZ', 'all'],
   ['roam.doorHalf', 'roamIndex', 'doorHalf', 'all'], ['roam.doorRoomA', 'roamIndex', 'doorRoomA', 'all'], ['roam.doorRoomB', 'roamIndex', 'doorRoomB', 'all'],
@@ -41,8 +36,6 @@ const ARRAYS = /** @type {const} */ ([
 ]);
 
 const NAV_SCALARS = ['cell', 'inv', 'w', 'h', 'count', 'ox', 'oz', 'roomCount', 'edgeReady', 'agentClear', 'doorClear', 'walkableCount', 'regionCount', 'startCell'];
-const SPAWN_SCALARS = ['count', 'doorCount', 'pocketCount', 'virtualFallback', 'skippedVirtual', 'roam', 'roomsWithCandidates', 'rng', 'recentHead',
-  'failStreak', 'lastTier', 'lastX', 'lastZ', 'lastEvals', 'logHead', 'logCount'];
 const ROAM_SCALARS = ['roomCount', 'doorCount', 'fieldSlots', 'fieldsDone', 'fieldsSkipped', 'task', 'phase', 'pos', 'door', 'built', 'edgeReady',
   'fieldsReady', 'bakeMs', 'bakeSlices', 'maxSliceMs', 'edgeCells'];
 const WORLD_SCALARS = ['virtual', 'partialVirtual', 'floorY0', 'roamOn', 'coveredFurniture'];
@@ -59,7 +52,6 @@ function lengthOf(core, rule, arr) {
     case 'region': return Math.min(arr.length, core.nav.regionCount + 1);
     case 'shapes': return core.shapes.count;
     case 'shapes8': return core.shapes.count * 8;
-    case 'spawn': return core.spawner.count;
     default: return arr.length;
   }
 }
@@ -115,7 +107,6 @@ export function exportCore(core) {
     nav: pick(nav, NAV_SCALARS),
     shapes: { count: sh.count, floorY0: sh.floorY0, ceilingY: sh.ceilingY, dropped: sh.dropped, skipCovered: sh.skipCovered, coveredCount: sh.coveredCount,
       label: sh.label.slice(0, sh.count), floors: sh.floors, ceilings: sh.ceilings },
-    spawn: pick(c.spawner, SPAWN_SCALARS),
     roam: pick(R, ROAM_SCALARS),
     world: { ...pick(c, WORLD_SCALARS), zone: { ...c.zone }, start: { ...c.start }, doorOpen: c.doorOpen.slice(), stats: c.stats, layout: c.layout,
       meshStats: c.meshStats },
@@ -200,8 +191,6 @@ export function commitScalars(core, meta) {
   for (let i = 0; i < m.count; i++) sh.label[i] = m.label[i];
   sh.floors = m.floors;
   sh.ceilings = m.ceilings;
-  Object.assign(core.spawner, meta.spawn);
-  core.spawner.rsActive = false;
   Object.assign(core.roamIndex, meta.roam);
   const w = meta.world;
   for (const k of WORLD_SCALARS) core[k] = w[k];

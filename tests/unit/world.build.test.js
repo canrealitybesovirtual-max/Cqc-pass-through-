@@ -10,10 +10,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { Session } from 'node:inspector/promises';
 import { WorldCore } from '../../src/world/WorldCore.js';
 import { NAV_DOOR, NAV_FURN, NAV_POCKET, NAV_VIRTUAL, NAV_ZONE } from '../../src/world/NavGrid.js';
-import { PATH_PENDING } from '../../src/world/PathPlanner.js';
 import { OCC_INDICES_PER_BOX, writeOccluderBoxes } from '../../src/world/Occluder.js';
 import { SnapshotBuilder } from '../../src/world/SnapshotBuilder.js';
 
@@ -145,116 +143,6 @@ test('nav: door gaps carved through both wall slabs; the bedroom is one door awa
   assert.ok(g.pathDistance(4.0, -2.0) > 4.5 && g.pathDistance(4.0, -2.0) < 6.5);
 });
 
-test('A* from the bedroom to the living room goes through the door', () => {
-  const w = world();
-  const p = w.createPlanner();
-  p.request(0, 4.0, -0.6, 2.6, -2.6);
-  const out = new Float32Array(64);
-  let n;
-  while ((n = p.result(0, out)) === PATH_PENDING) p.step(500);
-  assert.ok(n >= 3, `points ${n}`);
-  let through = false;
-  for (let i = 0; i < n; i++) assert.ok(w.nav.isWalkable(out[2 * i], out[2 * i + 1]));
-  for (let i = 1; i < n; i++) {
-    const ax = out[2 * i - 2], az = out[2 * i - 1], bx = out[2 * i], bz = out[2 * i + 1];
-    assert.ok(w.nav.lineWalkable(ax, az, bx, bz));
-    if ((ax - 3.05) * (bx - 3.05) <= 0) {
-      const z = az + ((3.05 - ax) / (bx - ax)) * (bz - az);
-      assert.ok(z > -2.6 && z < -1.75, `crosses the wall at z ${z}`);
-      through = true;
-    }
-  }
-  assert.ok(through);
-});
-
-test('findSpawn: behind the bedroom door or in the hallway pocket, hidden, reachable, ≥ minDist, varied', () => {
-  const w = new WorldCore();
-  w.build(house(), { x: 0, z: 0 });
-  const out = { x: 0, z: 0 };
-  const seen = new Set();
-  const p = w.createPlanner();
-  let bedroom = 0, pocket = 0;
-  for (let k = 0; k < 12; k++) {
-    w.update(0, k * 15000); // 15 s apart: the recent-spawn memory has expired
-    // Looking straight at the bedroom door.
-    assert.ok(w.findSpawn(0, 0, 3, -2.175, 3.5, out), `spawn ${k}`);
-    assert.equal(w.spawner.lastTier, 3, 'far side of a door, hidden');
-    // v0.4.1: the hallway pocket is hidden by its door curtain (out of sight whatever the sight lines through the door)
-    const inPocket = w.nav.isHidden(out.x, out.z);
-    assert.ok(out.x > 3.1 || (inPocket && out.z < -3.1), `in the bedroom or behind the hallway door: ${out.x}, ${out.z}`);
-    if (inPocket) pocket++; else bedroom++;
-    assert.ok(Math.hypot(out.x, out.z) >= 3.5);
-    assert.ok(w.nav.isReachable(out.x, out.z));
-    const fy = w.floorY(out.x, out.z);
-    if (!inPocket) for (const hh of [0.45, 1.1, 1.65]) assert.equal(w.segmentClear(0, -0.004 + 1.6, 0, out.x, fy + hh, out.z), false);
-    seen.add(`${out.x.toFixed(2)},${out.z.toFixed(2)}`);
-    // An enemy spawned there can walk up to the player (the player zone splits the living room into two
-    // regions in this stationary build: the hallway pocket's side reaches the zone from the west)
-    const reg = w.nav.region[w.nav.index(out.x, out.z)];
-    let gi = -1, gd = Infinity;
-    for (let i = 0; i < w.nav.count; i++) {
-      if (w.nav.region[i] !== reg || !w.nav.isWalkable(w.nav.centerX(i), w.nav.centerZ(i))) continue;
-      const d = Math.hypot(w.nav.centerX(i), w.nav.centerZ(i));
-      if (d < gd) { gd = d; gi = i; }
-    }
-    assert.ok(gi >= 0 && gd < 3.5, `his region reaches the player: ${gd}`);
-    p.request(1, out.x, out.z, w.nav.centerX(gi), w.nav.centerZ(gi));
-    while (p.pending()) p.step(1000);
-    assert.ok(p.result(1, new Float32Array(64)) >= 2);
-  }
-  assert.ok(seen.size >= 3, `varied: ${[...seen].join(' ')}`);
-  assert.ok(bedroom > 0 && pocket > 0, `both doors used: bedroom ${bedroom}, hallway pocket ${pocket}`);
-});
-
-test('findSpawn: recent spawns are avoided; impossible distances fail; same seed, same sequence', () => {
-  const a = new WorldCore(), b = new WorldCore();
-  a.build(house(), { x: 0, z: 0 });
-  b.build(house(), { x: 0, z: 0 });
-  const o1 = { x: 0, z: 0 }, o2 = { x: 0, z: 0 };
-  assert.ok(a.findSpawn(0, 0, 0, -1, 3, o1));
-  if (a.findSpawn(0, 0, 0, -1, 3, o2)) assert.ok(Math.hypot(o1.x - o2.x, o1.z - o2.z) >= 1.0, 'not on top of the last one');
-  assert.equal(a.findSpawn(0, 0, 0, -1, 30, o1), false);
-  assert.equal(a.spawner.lastTier, 0);
-  a.build(house(), { x: 0, z: 0 }); // a rebuild restarts the seeded sequence
-  const sa = [], sb = [];
-  for (let k = 0; k < 5; k++) {
-    a.update(0, 100000 + k * 20000); b.update(0, 100000 + k * 20000);
-    a.findSpawn(0, 0, 1, -1, 3, o1); b.findSpawn(0, 0, 1, -1, 3, o2);
-    sa.push(o1.x, o1.z); sb.push(o2.x, o2.z);
-  }
-  assert.deepEqual(sa, sb);
-});
-
-test('findSpawn and raycast do not allocate (sampling heap profiler, world code only)', async () => {
-  const w = world();
-  const h = hit(), out = { x: 0, z: 0 };
-  const run = (n) => {
-    for (let i = 0; i < n; i++) {
-      const a = (i % 64) * 0.098;
-      w.raycast(0, 1.5, 0, Math.cos(a), -0.2, Math.sin(a), 20, h);
-      w.segmentClear(0, 1.6, 0, 4 + (i % 7) * 0.2, 1.2, -2);
-      w.floorY(a, -a);
-      if ((i & 63) === 0) { w.update(0, i * 1000); w.findSpawn(0, 0, Math.cos(a), Math.sin(a), 3, out); }
-    }
-  };
-  run(100000); // past JIT tiering (interpreted and baseline code box doubles)
-  const session = new Session();
-  session.connect();
-  await session.post('HeapProfiler.enable');
-  await session.post('HeapProfiler.startSampling', { samplingInterval: 128 });
-  run(50000);
-  const { profile } = await session.post('HeapProfiler.stopSampling');
-  session.disconnect();
-  let bytes = 0;
-  const sites = [];
-  const walk = (node) => {
-    if (node.selfSize && node.callFrame.url.includes('/src/world/')) { bytes += node.selfSize; sites.push(`${node.callFrame.functionName}:${node.callFrame.lineNumber + 1}`); }
-    for (const c of node.children) walk(c);
-  };
-  walk(profile.head);
-  assert.ok(bytes < 4096, `world code allocated ~${bytes} bytes in 50,000 rounds at ${sites.join(', ')}`);
-});
-
 test('occluder: every wall piece and box, door openings left open, boxes shrunk 2 cm, faces outward', () => {
   const w = world();
   const boxes = w.layout.boxes;
@@ -304,12 +192,6 @@ test('no snapshot, no floor, or a bad snapshot → a virtual open room around th
     assert.equal(w.raycast(1, 1.5, 2, 1, 0, 0, 50, hit()), false, 'no walls');
     assert.equal(w.raycast(1, 1.5, 2, 0, 1, 0, 50, hit()), false, 'open above');
     assert.ok(w.nav.isWalkable(5, 2) && !w.nav.isWalkable(2, 2));
-    const out = { x: 0, z: 0 };
-    assert.ok(w.findSpawn(1, 2, 0, -1, 4, out));
-    assert.equal(w.spawner.lastTier, 1, 'nothing hides: out of view');
-    const dx = out.x - 1, dz = out.z - 2, d = Math.hypot(dx, dz);
-    assert.ok(d >= 4);
-    assert.ok(-dz / d <= Math.cos((100 * Math.PI) / 180) + 1e-6, 'outside ±100° of the view');
   }
   const w = new WorldCore();
   w.build({ version: 9 }, { x: 0, z: 0 });

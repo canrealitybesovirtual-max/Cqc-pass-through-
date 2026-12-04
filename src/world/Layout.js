@@ -83,10 +83,9 @@ import { cleanPolygon, convexOverlapArea, distSqToPolygon, rectCorners, rectFrom
  */
 /**
  * @typedef {{ cx: number, cz: number, c: number, s: number, hx: number, hz: number, y0: number, y1: number,
- *   label: string, kind: 'wall'|'furniture'|'curtain', face: number, jamb0: boolean, jamb1: boolean,
+ *   label: string, kind: 'wall'|'furniture', face: number, jamb0: boolean, jamb1: boolean,
  *   lintel: boolean, sill: boolean, navBlock: boolean, source: string, wall: number, covered?: boolean }} Box
  *   face: for wall pieces, the local-z side (−1/+1) of the real wall face; 0 for furniture.
- *   kind 'curtain' (v0.4.1): a door curtain (Layout.curtains only, never in `boxes`).
  *   jamb0/jamb1: the −x / +x end of a wall piece borders a door opening.
  *   source: 'wall' | 'inferred' for wall pieces; 'mesh' | 'plane' | 'mesh+plane' for furniture.
  *   wall: the wall id of a wall piece (-1 for furniture).
@@ -97,9 +96,7 @@ import { cleanPolygon, convexOverlapArea, distSqToPolygon, rectCorners, rectFrom
  * @typedef {{ floors: Floor[], ceilings: Ceiling[], walls: Wall[], doors: Door[], boxes: Box[], furniture: Box[],
  *   floorRef: number, floorY0: number, ceilingY: number, virtual: boolean, partialVirtual: boolean,
  *   bounds: { x0: number, x1: number, z0: number, z1: number }, notes: string[],
- *   mappedFloors: number, inferredWalls: number, pockets: number, curtains?: Box[], scanWalked?: number[][]|null }} Layout
- *   curtains (v0.4.1, set by WorldCore after the nav bake): depth-only boxes in the open doors that lead from
- *   scanned rooms into unscanned space (a pocket, or floor behind the real walls); occluder only (no nav, no shapes).
+ *   mappedFloors: number, inferredWalls: number, pockets: number, scanWalked?: number[][]|null }} Layout
  */
 /**
  * @typedef {{ doorOpen?: ArrayLike<boolean|undefined|null>|null, defaultDoorOpen?: boolean, interiorSlab?: 'player'|'centred' }} LayoutOptions

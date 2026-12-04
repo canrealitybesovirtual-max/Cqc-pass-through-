@@ -95,7 +95,7 @@ export class HomePage {
   loadFailed(error) {
     this.load = 'failed';
     this.loadBox.hidden = false;
-    this.loadText.textContent = `Loading failed: ${error}. Enter MR needs the game files; the probe sessions still work. Reload the page to try again.`;
+    this.loadText.textContent = `Loading failed: ${error}. Enter MR needs the app files; the probe sessions still work. Reload the page to try again.`;
     this.loadText.className = 'bad';
     this.setButtons(true);
   }
@@ -122,7 +122,7 @@ export class HomePage {
     else { this.support.textContent = 'Mixed reality is supported.'; this.support.className = 'ok'; }
 
     /** @type {[string, string][]} */
-    const buttons = [['bPlay', 'play'], ['bSpot', 'spot'], ['bProbe', 'probe'], ['bBounds', 'bounds'], ['bVR', 'vr'], ['bRetry', 'reduced']];
+    const buttons = [['bPlay', 'play'], ['bProbe', 'probe'], ['bBounds', 'bounds'], ['bVR', 'vr'], ['bRetry', 'reduced']];
     for (const [id, mode] of buttons) {
       // No await, no work before enter(): the click is the user gesture requestSession needs.
       $(id).addEventListener('click', () => {
@@ -130,16 +130,7 @@ export class HomePage {
         if (this.onEnter) this.onEnter(mode);
       });
     }
-    // v0.6: the two new game modes (the whole house, like Enter MR)
-    for (const [id, gm] of [['bClear', 'clear'], ['bDefend', 'defend']]) {
-      const b = document.getElementById(id);
-      if (b) b.addEventListener('click', () => {
-        app.gameMode = gm;
-        app.enter('play');
-        if (this.onEnter) this.onEnter('play');
-      });
-    }
-    // v0.5: the walkthrough scan, then play (the house is learned and kept on this device)
+    // v0.5: the walkthrough scan, then the house (learned and kept on this device)
     const scan = document.getElementById('bScan');
     if (scan) scan.addEventListener('click', () => {
       app.scanNext = true;
@@ -162,15 +153,12 @@ export class HomePage {
 
   /**
    * @param {string} mode
-   * @param {boolean} [game] the session runs the game (exit with Y, not the grips)
+   * @param {boolean} [game] the session runs the house (exit with Y, not the grips)
    * @param {string|null} [spaceNote] the honest boundary line when Roam has no whole-house tracking (page only)
-   * @param {string} [style] 'roam' | 'spot'
    */
-  inXR(mode, game = false, spaceNote = null, style = 'roam') {
-    const menu = 'Menu and pause: look at your watch and touch it with the right controller (or point and pull the trigger). Exit: watch → EXIT, or hold Y for 2 s.';
-    const start = style === 'spot' ? 'Stand in an open spot and pull the trigger to start.'
-      : 'Pull the trigger to start, then walk anywhere in the house (walk, don’t run). If the game starts with a scan (the first time in a house, or Scan house): walk every room, then hold the trigger 2 s.';
-    this.note(game ? `In ${mode}. ${start} ${menu}${spaceNote ? ` ${spaceNote}.` : ''}` : `In ${mode}. Hold both grips for 1 s to exit.`);
+  inXR(mode, game = false, spaceNote = null) {
+    const how = 'If it starts with a scan (the first time in a house, or Scan house): walk every room, then hold the trigger 2 s. Exit: hold Y for 2 s.';
+    this.note(game ? `In ${mode}. ${how}${spaceNote ? ` ${spaceNote}.` : ''}` : `In ${mode}. Hold both grips for 1 s to exit.`);
   }
 
   /**
@@ -198,7 +186,7 @@ export class HomePage {
     const sup = this.sup || {};
     const ready = this.load === 'ready', idle = this.load !== 'loading';
     /** @type {[string, boolean][]} */
-    const gate = [['bPlay', !!sup.ar && ready], ['bScan', !!sup.ar && ready], ['bClear', !!sup.ar && ready], ['bDefend', !!sup.ar && ready], ['bSpot', !!sup.ar && ready], ['bProbe', !!sup.ar && idle], ['bBounds', !!sup.ar && idle], ['bVR', !!sup.vr && idle], ['bRetry', !!sup.ar && ready]];
+    const gate = [['bPlay', !!sup.ar && ready], ['bScan', !!sup.ar && ready], ['bProbe', !!sup.ar && idle], ['bBounds', !!sup.ar && idle], ['bVR', !!sup.vr && idle], ['bRetry', !!sup.ar && ready]];
     for (const [id, ok] of gate) { const b = /** @type {HTMLButtonElement|null} */ (document.getElementById(id)); if (b) b.disabled = !on || !ok; }
   }
 
@@ -223,7 +211,7 @@ export class HomePage {
       const D = P.liveDepth;
       if (D && D.granted) bits.push(D.active ? `depth ${D.valid ? `${D.width}×${D.height}, ${D.textureChanges ? 'new texture per frame' : 'one texture'}` : 'no valid frames'}` : `depth off (${D.why})`);
       const G = r.play;
-      if (G && G.world) bits.push(`${G.mode ? `${G.mode}: ` : ''}${G.world.describe}; wave ${G.wave ?? 0}, ${G.kills ?? 0} kills`);
+      if (G && G.world) bits.push(`${G.mode ? `${G.mode}: ` : ''}${G.world.describe}`);
       if (G && G.roam && G.roam.spaceNote) bits.push(G.roam.spaceNote);
       const F = P.frameRate;
       if (F && F.target) bits.push(`${F.target} Hz requested: ${F.request}${F.hzAtEnd ? `, ${F.hzAtEnd} Hz measured` : ''}`);

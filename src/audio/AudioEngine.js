@@ -9,9 +9,8 @@ import { headPose, quatForward, quatUp } from '../game/head.js';
  *   const audio = new AudioEngine();
  *   await audio.decodeAll(assets.sounds);   // before Enter: every clip decoded
  *   audio.unlock();                          // synchronously inside the Enter click
- *   audio.bind(events);                      // enemyShot / enemyHit sounds
  *   // each frame, as the `audio` system: audio.update(dt, t, frame, ctx)
- *   audio.play('glockShot', x, y, z);        // → voice id or −1
+ *   audio.play('key', x, y, z);        // → voice id or −1
  *
  * Graph (built once, at the first decodeAll() or unlock(), on the same context):
  *   voice: source → gain → lowpass (air + occlusion) → panner → sfx bus ─┐
@@ -24,7 +23,7 @@ import { headPose, quatForward, quatUp } from '../game/head.js';
  * Per play the only allocation is the AudioBufferSourceNode the browser
  * requires. No decode and no `.buffer` assignment on a convolver ever happen
  * after load. Realism:
- * - distance: inverse law per sound (enemy shots ref 2.5 m, rolloff 0.85, CQC);
+ * - distance: inverse law per sound (ref and rolloff per sound);
  * - air absorption: lowpass 20 kHz × e^(−d / 55 m) (CQC);
  * - occlusion: when the world blocks the line from the head, lowpass 1.1 kHz
  *   and −6 dB (fewer highs through drywall);
@@ -47,36 +46,14 @@ export const SOUND_DEFAULT = Object.freeze({ pri: 2, gain: 0.7, ref: 1, roll: 1,
 /** @param {number} pri @param {number} gain @param {number} ref @param {number} roll @param {number} wet @param {number} jit @param {boolean} hrtf */
 const S = (pri, gain, ref, roll, wet, jit, hrtf) => Object.freeze({ pri, gain, ref, roll, wet, jit, hrtf });
 
-/** @type {Readonly<Record<string, SoundCfg>>} */
-export const SOUNDS = Object.freeze({
-  // your own gun, at the gun: equal-power is enough, keep HRTF for enemies
-  glockShot: S(5, 1.0, 1.5, 1, 0.3, 0.03, false),
-  akShot: S(5, 1.0, 1.5, 1, 0.32, 0.03, false),
-  dry: S(4, 0.7, 0.5, 1, 0.04, 0.04, false),
-  dryReset: S(4, 0.45, 0.5, 1, 0.03, 0.04, false),
-  glockMagOut: S(4, 0.75, 0.6, 1, 0.08, 0.04, false),
-  glockMagIn: S(4, 0.8, 0.6, 1, 0.08, 0.04, false),
-  glockRackBack: S(4, 0.8, 0.6, 1, 0.08, 0.04, false),
-  glockRackFwd: S(4, 0.85, 0.6, 1, 0.08, 0.04, false),
-  glockSlideRel: S(4, 0.85, 0.6, 1, 0.08, 0.04, false),
-  akMagOut: S(4, 0.8, 0.6, 1, 0.08, 0.04, false),
-  akMagIn: S(4, 0.85, 0.6, 1, 0.08, 0.04, false),
-  akRackBack: S(4, 0.85, 0.6, 1, 0.08, 0.04, false),
-  akRackFwd: S(4, 0.9, 0.6, 1, 0.08, 0.04, false),
-  brassS: S(1, 0.45, 0.8, 1.2, 0.06, 0.08, false),
-  brassM: S(1, 0.5, 0.8, 1.2, 0.06, 0.08, false),
-  magDrop: S(2, 0.6, 1, 1, 0.08, 0.06, false),
-  holsterIn: S(3, 0.6, 0.6, 1, 0.04, 0.05, false),
-  holsterOut: S(3, 0.6, 0.6, 1, 0.04, 0.05, false),
-  cloth: S(1, 0.35, 0.6, 1, 0.03, 0.06, false),
-  // things you must locate: HRTF first
-  enemyShot: S(5, 0.85, 2.5, 0.85, 0.38, 0.04, true),
-  impactWall: S(2, 0.7, 1, 1, 0.15, 0.06, true),
-  impactFlesh: S(3, 0.8, 1, 1, 0.1, 0.06, true),
-  grunt: S(3, 0.75, 1.2, 1, 0.12, 0.05, true),
-  fall: S(3, 0.9, 1.5, 1, 0.15, 0.06, true),
-  step: S(2, 0.5, 1, 1.3, 0.06, 0.08, true),
-});
+/**
+ * Per-key sound settings (b0.1: empty; the boxing build adds its own). Unknown keys use SOUND_DEFAULT.
+ * A table can also be passed to the constructor (`new AudioEngine({ sounds })`).
+ * @type {Readonly<Record<string, SoundCfg>>}
+ */
+export const SOUNDS = Object.freeze({});
+
+export { S as soundCfg };
 
 export const MIX = Object.freeze({
   voices: 24,
@@ -108,11 +85,14 @@ export const MIX = Object.freeze({
 export class AudioEngine {
   /**
    * @param {{ AudioContextClass?: any, reverb?: boolean, occlusion?: boolean, seed?: number,
-   *   voices?: number, hrtf?: number, ui?: number }} [o]
+   *   voices?: number, hrtf?: number, ui?: number, sounds?: Readonly<Record<string, SoundCfg>> }} [o]
+   *   sounds: the per-key settings (default SOUNDS)
    */
   constructor(o = {}) {
     const g = /** @type {any} */ (globalThis);
     this.AC = o.AudioContextClass || g.AudioContext || g.webkitAudioContext || null;
+    /** Per-key sound settings. */
+    this.defs = o.sounds || SOUNDS;
     this.reverb = o.reverb !== false;
     this.occlusion = o.occlusion !== false;
     this.pool = new VoicePool(o.voices ?? MIX.voices, o.hrtf ?? MIX.hrtf, o.ui ?? MIX.uiVoices);
@@ -138,8 +118,6 @@ export class AudioEngine {
     /** Diagnostics; steals and drops are counted by the pool (`pool.steals`, `pool.drops`). */
     this.stats = { plays: 0, missing: 0, occluded: 0 };
     /** @type {(() => void)[]} */ this._unsub = [];
-    this._onEnemyShot = this._onEnemyShot.bind(this);
-    this._onEnemyHit = this._onEnemyHit.bind(this);
   }
 
   /** Decoded and the graph exists. */
@@ -310,31 +288,10 @@ export class AudioEngine {
     this.unlocked = true;
   }
 
-  /**
-   * Subscribe the event-driven sounds: `enemyShot` → 'enemyShot' at the muzzle,
-   * `enemyHit` → 'impactFlesh' at the wound (louder with damage). Other modules
-   * must not play these two for the same events.
-   * @param {import('../core/Events.js').Events} events
-   * @param {{ enemyShot?: boolean, enemyHit?: boolean }} [o]
-   */
-  bind(events, { enemyShot = true, enemyHit = true } = {}) {
-    this.unbind();
-    if (enemyShot) this._unsub.push(events.on('enemyShot', this._onEnemyShot));
-    if (enemyHit) this._unsub.push(events.on('enemyHit', this._onEnemyHit));
-  }
-
+  /** Drop event subscriptions (none in b0.1; kept for the boxing build's own). */
   unbind() {
     for (let i = 0; i < this._unsub.length; i++) this._unsub[i]();
     this._unsub.length = 0;
-  }
-
-  /** @param {{ x: number, y: number, z: number }} p */
-  _onEnemyShot(p) { this.play('enemyShot', p.x, p.y, p.z); }
-
-  /** @param {{ x: number, y: number, z: number, damage: number }} p */
-  _onEnemyHit(p) {
-    const d = p.damage > 0 ? (p.damage < 100 ? p.damage : 100) : 0;
-    this.play('impactFlesh', p.x, p.y, p.z, 0.7 + d * 0.003);
   }
 
   /**
@@ -351,7 +308,7 @@ export class AudioEngine {
     if (!ac || !this.unlocked || ac.state !== 'running') return -1;
     const bank = this.buffers[key];
     if (!bank || bank.length === 0) { this.stats.missing++; return -1; }
-    const c = SOUNDS[key] || SOUND_DEFAULT;
+    const c = this.defs[key] || SOUND_DEFAULT;
     const dx = x - this.lx, dy = y - this.ly, dz = z - this.lz;
     const d = Math.sqrt(dx * dx + dy * dy + dz * dz);
     let occl = false;

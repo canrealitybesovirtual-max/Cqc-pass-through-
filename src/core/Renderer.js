@@ -4,10 +4,10 @@ import * as THREE from 'three';
 /** Camera near plane (m): probe and depth sessions, and the desktop view. */
 export const CAMERA_NEAR = 0.05;
 /**
- * Near plane in play sessions without depth sensing (m): the AKM's stock sits
- * up to 0.27 m behind the grip and clipped through the face at 0.05 when
- * aiming. With depth sensing on, three takes the near plane from the depth
- * data instead, so depth sessions keep CAMERA_NEAR.
+ * Near plane in play sessions without depth sensing (m): things held close to
+ * the face (v0.3: the shooter's rifle stock; b0.1: the boxing gloves to come)
+ * clip at 0.05. With depth sensing on, three takes the near plane from the
+ * depth data instead, so depth sessions keep CAMERA_NEAR.
  */
 export const PLAY_NEAR = 0.02;
 
@@ -21,8 +21,8 @@ export const PLAY_NEAR = 0.02;
  * same holds for `scene.environment` (v0.3: a PMREM room, made here before
  * the warm-up and never replaced) and the tone mapping (v0.4: PBR Neutral, so
  * highlights roll off instead of clipping and base colours stay true).
- * RoomLight (src/fx/RoomLight.js) later changes only intensities, colours,
- * the sun's position, the environment intensity and rotation (uniforms).
+ * Later changes may touch only intensities, colours, the sun's position, the
+ * environment intensity and rotation (uniforms).
  *
  * @param {{ dev: boolean }} opts
  */
@@ -58,15 +58,6 @@ export function createRenderer({ dev }) {
   const hemi = new THREE.HemisphereLight(LIGHTING.hemiSky, LIGHTING.hemiGround, LIGHTING.hemi * L.light);
   const sun = new THREE.DirectionalLight(LIGHTING.sunColor, LIGHTING.sun * L.light);
   sun.position.fromArray(LIGHTING.sunPos);
-  // Two pooled point lights for muzzle flashes (player + nearest enemy). They always
-  // exist with intensity 0 so the light count (part of every program key) never changes.
-  /** @type {THREE.PointLight[]} */
-  const flashLights = [0, 1].map(() => {
-    const l = new THREE.PointLight(0xffc27a, 0, 4, 2);
-    l.castShadow = false;
-    scene.add(l);
-    return l;
-  });
   scene.add(hemi, sun);
 
   // Image-based light, made ONCE here, before any material compiles: scene.environment is part of
@@ -80,7 +71,7 @@ export function createRenderer({ dev }) {
   const camera = new THREE.PerspectiveCamera(70, 1, CAMERA_NEAR, 50);
 
   return {
-    renderer, scene, camera, gl, canvas, hemi, sun, flashLights, envTexture,
+    renderer, scene, camera, gl, canvas, hemi, sun, envTexture,
     lighting: { env: scene.environmentIntensity, hemi: hemi.intensity, sun: sun.intensity, toneMapping: tone.name, exposure: tone.exposure },
   };
 }

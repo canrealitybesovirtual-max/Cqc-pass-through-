@@ -90,7 +90,7 @@ export class PerfMonitor {
     this.prevInterval = 0;
     this.prevSys = new Float32Array(this.nSys);
     this.prevCalls = 0;
-    /** v0.6: the game's phase (index into PERF_TAGS) and enemies alive, set once a frame: hitches by phase. */
+    /** v0.6: the session's phase (index into PERF_TAGS) and a game counter (the shooter's enemies alive; b0.1: 0), set once a frame: hitches by phase. */
     this.tag = 0;
     this.alive = 0;
     this.tagFrames = new Uint32Array(8);
@@ -497,9 +497,9 @@ export class PerfMonitor {
 }
 
 /** Fixed values at the start of each hitch entry (see the constructor). */
-const HITCH_FIELDS = 12; // v0.6: + draw calls, the previous frame's, the phase tag, enemies alive
-/** v0.6: phase tags (`perf.tag`), set by the game once a frame. */
-export const PERF_TAGS = Object.freeze(['other', 'scan', 'fight', 'break', 'over', 'card']);
+const HITCH_FIELDS = 12; // v0.6: + draw calls, the previous frame's, the phase tag, the game counter
+/** Phase tags (`perf.tag`), set by the play session once a frame (b0.1: the shooter's fight / break / over tags became `play`). */
+export const PERF_TAGS = Object.freeze(['other', 'scan', 'play', 'card']);
 /** A marker names hitches this long after it was set (ms). */
 export const MARKER_MS = 500;
 

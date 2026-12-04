@@ -1,10 +1,8 @@
 /**
  * World follow-ups (gap audit F6, F7 data side, F8; risks "Space Setup
  * multi-room data" and "Door carving"):
- * - spawn fallback only beyond ±100° of the view; never on virtual floor unless
- *   the whole room is virtual; the tier of every spawn is recorded;
  * - per-door records and an open/closed flag (closed = not carved, solid);
- * - inferred walls on floor edges with no wall plane; spawn pockets behind
+ * - inferred walls on floor edges with no wall plane; virtual pockets behind
  *   doors into unmapped space;
  * - World.report() for the session record;
  * - interior walls inside one large floor polygon: the slab never sits in
@@ -19,7 +17,6 @@ import { Session } from 'node:inspector/promises';
 import { ShapeSet } from '../../src/world/Shapes.js';
 import { WorldCore, DOOR_CLEARANCE } from '../../src/world/WorldCore.js';
 import { NAV_DOOR, NAV_INSIDE, NAV_POCKET, NAV_VIRTUAL, NAV_WALK } from '../../src/world/NavGrid.js';
-import { PATH_PENDING } from '../../src/world/PathPlanner.js';
 import { EDGE_VERTS_PER_BOX, OVERLAY_COLOR, writeOccluderBoxes, writeOverlayEdges } from '../../src/world/Occluder.js';
 import { SnapshotBuilder } from '../../src/world/SnapshotBuilder.js';
 import { WALL_T } from '../../src/world/Layout.js';
@@ -28,7 +25,6 @@ import { DOORS, ROOMS, roomAt, toHouse, userHouse } from './world.houses.js';
 const house = () => JSON.parse(readFileSync(new URL('../fixtures/house.json', import.meta.url), 'utf8'));
 const hit = () => ({ dist: 0, x: 0, y: 0, z: 0, nx: 0, ny: 0, nz: 0, kind: 'none', surface: '', enemy: -1, part: '' });
 const near = (a, b, eps = 1e-3) => Math.abs(a - b) <= eps;
-const COS100 = Math.cos((100 * Math.PI) / 180);
 
 /** Is a point inside any occluder box (convex test on the written triangles)? */
 function occluderContains(boxes, p) {
@@ -48,84 +44,6 @@ function occluderContains(boxes, p) {
   return false;
 }
 
-/** A* between two points; returns the path as [x, z] pairs or null. */
-function path(w, ax, az, bx, bz) {
-  const p = w.createPlanner();
-  p.request(0, ax, az, bx, bz);
-  const out = new Float32Array(256);
-  let n;
-  while ((n = p.result(0, out)) === PATH_PENDING) p.step(2000);
-  if (n < 2) return null;
-  const pts = [];
-  for (let i = 0; i < n; i++) pts.push([out[2 * i], out[2 * i + 1]]);
-  return pts;
-}
-
-// ---------------------------------------------------------------- spawns (F6)
-
-test('spawn fallback: only beyond ±100° of the view; every find is counted by tier and logged', () => {
-  const w = new WorldCore();
-  w.build(null, { x: 1, z: 2 }); // virtual open room: nothing hides, so every spawn is the fallback tier
-  const out = { x: 0, z: 0 };
-  let ok = 0;
-  for (let k = 0; k < 30; k++) {
-    w.update(0, k * 12000);
-    const a = k * 0.7, vx = Math.cos(a), vz = Math.sin(a);
-    if (!w.findSpawn(1, 2, vx, vz, 3.5, out)) continue;
-    ok++;
-    assert.equal(w.spawner.lastTier, 1);
-    const dx = out.x - 1, dz = out.z - 2, d = Math.hypot(dx, dz);
-    assert.ok((dx * vx + dz * vz) / d <= COS100 + 1e-6, `spawn ${k} at ${Math.round((Math.acos((dx * vx + dz * vz) / d) * 180) / Math.PI)}° from the view`);
-  }
-  assert.ok(ok >= 25, `${ok} of 30 found`);
-  const s = w.report().spawn;
-  assert.equal(s.finds.tier1, ok);
-  assert.equal(s.finds.none, 30 - ok);
-  assert.equal(s.recent.length, 16, 'the last 16 spawns');
-  assert.ok(s.recent.every((r) => r.tier === 1));
-  assert.ok(s.virtualFallback === false, 'the whole room is virtual: allowed, not a fallback');
-  // No view direction: a visible spawn is never allowed.
-  const w2 = new WorldCore();
-  w2.build(null, { x: 0, z: 0 });
-  assert.equal(w2.findSpawn(0, 0, 0, 0, 3, out), false);
-  assert.equal(w2.report().spawn.finds.none, 1);
-});
-
-test('virtual floor (the patch around a player off the map) is never a spawn point when mapped floor qualifies', () => {
-  const w = new WorldCore();
-  w.build(house(), { x: -1.15, z: -6 }); // in the unmapped hallway: an 8 m virtual patch around the player
-  assert.equal(w.partialVirtual, true);
-  const g = w.nav;
-  // The patch overlaps the living room: those cells stay mapped (not virtual).
-  assert.ok((g.flags[g.index(0, -2)] & NAV_VIRTUAL) === 0, 'living room cell under the patch is mapped');
-  assert.ok(g.flags[g.index(-1.15, -4.5)] & NAV_VIRTUAL);
-  assert.ok(w.spawner.count > 0);
-  for (let c = 0; c < w.spawner.count; c++) {
-    const i = g.index(w.spawner.x[c], w.spawner.z[c]);
-    assert.equal(g.flags[i] & NAV_VIRTUAL, 0, `candidate ${c} on virtual floor`);
-  }
-  assert.equal(w.spawner.virtualFallback, false);
-  assert.ok(w.spawner.skippedVirtual > 0);
-  const out = { x: 0, z: 0 };
-  for (let k = 0; k < 10; k++) {
-    w.update(0, k * 12000);
-    if (w.findSpawn(-1.15, -6, 0, -1, 3.5, out)) assert.equal(g.flags[g.index(out.x, out.z)] & NAV_VIRTUAL, 0);
-  }
-});
-
-test('no mapped spawn point at all → virtual floor is used, and the report says so', () => {
-  // A 1.6 × 1.6 m mapped floor (a closet) and the player 3 m outside it.
-  const b = new SnapshotBuilder();
-  const f = [[0, 0], [1.6, 0], [1.6, 1.6], [0, 1.6]];
-  b.floor(f, 0);
-  const w = new WorldCore();
-  w.build(b.build(), { x: 4.6, z: 0.8 });
-  assert.equal(w.partialVirtual, true);
-  assert.equal(w.spawner.virtualFallback, true);
-  assert.ok(w.spawner.count > 0);
-  assert.ok(w.report().spawn.virtualFallback);
-  assert.ok(w.stats.notes.some((n) => /virtual floor used/.test(n)));
-});
 
 // ---------------------------------------------------------------- doors (F7 data side)
 
@@ -151,10 +69,9 @@ test('door records: matched walls, offsets, width, bottom, walkable, side, where
   const r = w.report();
   assert.deepEqual(r.doors[2], {
     id: 2, c: [r.doors[2].c[0], r.doors[2].c[1]], width: 0.9, bottom: 0, y: [0, 2.03], walls: [0], offsets: [0.01],
-    walkable: true, passable: true, inZone: false, open: true, side: 'front', leadsTo: 'unmapped', pocket: true, curtain: true,
+    walkable: true, passable: true, inZone: false, open: true, side: 'front', leadsTo: 'unmapped', pocket: true,
   });
-  assert.equal(r.doors[0].curtain, false, 'the bedroom door joins two scanned rooms: no curtain');
-  assert.deepEqual(r.hidden, { rooms: 0, curtains: 1, pocketCells: 0 });
+  assert.deepEqual(r.hidden, { rooms: 0 });
   assert.equal(w.stats.passableDoors, 3);
 });
 
@@ -181,7 +98,6 @@ test('a closed door is not carved: the wall stays solid for bullets, sight, the 
   w.build(house(), { x: 0, z: 0 }, { doors: [false, false] });
   assert.equal(w.nav.isReachable(4.0, -2.0), false, 'bedroom sealed');
   assert.ok(w.raycast(0, 1.2, -2.175, 1, 0, 0, 20, h) && near(h.x, 3.0), 'shot stops at the closed bedroom door');
-  for (let c = 0; c < w.spawner.count; c++) assert.ok(w.spawner.x[c] < 3, 'no spawn candidate in the sealed bedroom');
   // setDoorOpen + rebuild reopens it with the same snapshot and start.
   assert.equal(w.setDoorOpen(0, true), true);
   assert.equal(w.setDoorOpen(1, true), true);
@@ -265,7 +181,7 @@ test('inferred walls: a floor edge with no wall plane gets one (door cut into it
   assert.ok(near(iw2[0].y1, 2.4) && near(iw2[0].ax, 0) && near(iw2[0].len, 4), JSON.stringify(iw2[0]));
 });
 
-test('pockets: a door into unmapped space gets a small virtual floor behind it; enemies spawn there and walk in', () => {
+test('pockets: a door into unmapped space gets a small virtual floor behind it, reachable through the door', () => {
   const w = new WorldCore();
   // From (2, 0.5) the pocket is hidden by the north wall (from (0, 0) it is in plain view through the door).
   w.build(house(), { x: 2, z: 0.5 });
@@ -275,37 +191,8 @@ test('pockets: a door into unmapped space gets a small virtual floor behind it; 
   assert.ok(pf.area > 3 && pf.area < 4.5, `pocket ${pf.area} m²`);
   assert.ok(pf.z1 < -2.95 && pf.z0 > -5.2, 'behind the north wall, at most ~2 m deep');
   assert.equal(L.pockets, 1);
-  assert.ok(w.spawner.pocketCount >= 1 && w.spawner.pocketCount <= 3, `${w.spawner.pocketCount} pocket candidates`);
-  // Spawns: some from the pocket (hidden, behind a door), the rest in the bedroom.
-  const out = { x: 0, z: 0 };
-  let inPocket = 0, inBedroom = 0;
-  for (let k = 0; k < 40; k++) {
-    w.update(0, k * 11000);
-    assert.ok(w.findSpawn(2, 0.5, -1, -1, 3.5, out));
-    assert.equal(w.spawner.lastTier, 3);
-    const f = g.flags[g.index(out.x, out.z)];
-    if (f & NAV_POCKET) inPocket++;
-    else if (out.x > 3.1) inBedroom++;
-  }
-  // From here the bedroom is in view through its door, so the hidden pocket delivers most enemies.
-  assert.ok(inPocket >= 20, `pocket ${inPocket}, bedroom ${inBedroom}`);
-  const fromStart = w.report().spawn;
-  // (the bedroom's candidates are within 3.5 m of this spot: never used; one pocket cell shows through the door)
-  const fs0 = fromStart.fromStart;
-  assert.ok(fromStart.pocket >= 1 && fs0.tier3 >= 1 && fs0.tier3 + fs0.tier2 + fs0.visible + fs0.tooNear === fromStart.candidates, JSON.stringify(fs0));
-  // From the pocket to the living room: through the hallway door.
-  const p = path(w, -1.15, -4.3, 1.0, -2.6);
-  assert.ok(p, 'path from the pocket');
-  let crossed = false;
-  for (let i = 1; i < p.length; i++) {
-    const [ax, az] = p[i - 1], [bx, bz] = p[i];
-    if ((az + 3.05) * (bz + 3.05) <= 0) {
-      const x = ax + ((-3.05 - az) / (bz - az)) * (bx - ax);
-      assert.ok(x > -1.6 && x < -0.7, `crosses the north wall at x ${x}`);
-      crossed = true;
-    }
-  }
-  assert.ok(crossed);
+  assert.ok(g.flags[g.index(-1.15, -4.3)] & NAV_POCKET, 'pocket cells');
+  assert.ok(g.isReachable(-1.15, -4.3), 'reachable through the hallway door');
   // A door into mapped space gets none; a door whose far side is mapped 1 m out has no room for one.
   const b = new SnapshotBuilder();
   const r = [[0, 0], [5, 0], [5, 4], [0, 4]];
@@ -397,7 +284,7 @@ function slabsInFrontOfPlayer(w, sx, sz) {
   return { bad, seen };
 }
 
-test("the user's layout (2 floors 111 m² + 14.4 m², 16 walls, 6 doors): carving, wall sides, spawns in several rooms, build time", (t) => {
+test("the user's layout (2 floors 111 m² + 14.4 m², 16 walls, 6 doors): carving, wall sides, build time", (t) => {
   for (const outward of [false, true]) {
     const b = userHouse({ outward });
     const snap = b.build();
@@ -443,33 +330,6 @@ test("the user's layout (2 floors 111 m² + 14.4 m², 16 walls, 6 doors): carvin
       assert.ok(r.seen >= 8, `start (${rx}, ${rz}): ${r.seen} face points seen`);
     }
 
-    // Spawn candidates in several rooms, never in the sealed closet or on virtual floor.
-    const rooms = new Map();
-    for (let c = 0; c < w.spawner.count; c++) {
-      const [hx, hz] = toHouse(b, w.spawner.x[c], w.spawner.z[c]);
-      const name = roomAt(hx, hz);
-      rooms.set(name, (rooms.get(name) || 0) + 1);
-      assert.equal(w.nav.flags[w.nav.index(w.spawner.x[c], w.spawner.z[c])] & NAV_VIRTUAL, 0);
-    }
-    assert.ok(!rooms.has('closet'));
-    const withCands = [...rooms.entries()].filter(([n, k]) => n && k >= 4).map(([n]) => n).sort();
-    assert.ok(withCands.length >= 5, `rooms with spawn candidates: ${withCands.join(' ')}`);
-    const rep = w.report();
-    assert.equal(rep.spawn.candidates, w.spawner.count);
-    assert.ok(rep.spawn.fromStart.tier3 >= 50, `hidden behind a door from the start: ${rep.spawn.fromStart.tier3}`);
-    // Spawns over a session come from several rooms, all hidden behind a door.
-    const out = { x: 0, z: 0 };
-    const spawnRooms = new Set();
-    const [vx, vz] = b.dirToWorld(-1, 0);
-    for (let k = 0; k < 40; k++) {
-      w.update(0, k * 11000);
-      assert.ok(w.findSpawn(px, pz, vx, vz, 4, out));
-      assert.equal(w.spawner.lastTier, 3);
-      spawnRooms.add(roomAt(...toHouse(b, out.x, out.z)));
-    }
-    assert.ok(spawnRooms.size >= 3, `spawn rooms: ${[...spawnRooms].join(' ')}`);
-    assert.equal(w.report().spawn.finds.tier3, 40);
-
     // Closing the A–C door (id 0) cuts off A and B (B's only door leads to A).
     assert.ok(w.setDoorOpen(0, false));
     w.rebuild();
@@ -477,10 +337,6 @@ test("the user's layout (2 floors 111 m² + 14.4 m², 16 walls, 6 doors): carvin
       const [cx, cz] = ROOMS[name];
       const [x, z] = b.toWorld(cx + 2, cz + 1.5);
       assert.equal(w.nav.isReachable(x, z), false, `room ${name} sealed`);
-    }
-    for (let c = 0; c < w.spawner.count; c++) {
-      const n = roomAt(...toHouse(b, w.spawner.x[c], w.spawner.z[c]));
-      assert.ok(n !== 'A' && n !== 'B', 'no spawn candidate behind the closed door');
     }
     w.setDoorOpen(0, true);
     w.rebuild();
@@ -496,7 +352,7 @@ test("the user's layout (2 floors 111 m² + 14.4 m², 16 walls, 6 doors): carvin
   const N = 5;
   for (let k = 0; k < N; k++) w.build(snap, { x: px, z: pz });
   const warm = (performance.now() - t0) / N;
-  t.diagnostic(`user layout build ${warm.toFixed(2)} ms warm (stats.buildMs ${w.stats.buildMs.toFixed(2)}), ${w.nav.count} cells, ${w.spawner.count} spawn candidates`);
+  t.diagnostic(`user layout build ${warm.toFixed(2)} ms warm (stats.buildMs ${w.stats.buildMs.toFixed(2)}), ${w.nav.count} cells`);
   assert.ok(warm < 150, `build ${warm} ms (desktop Node bound)`);
   assert.ok(w.stats.buildMs > 0 && w.report().buildMs === Math.round(w.stats.buildMs * 10) / 10);
 });
@@ -526,8 +382,6 @@ test('World.report(): compact, JSON-safe, everything the session record needs', 
   assert.equal(r.furniture.length, 24);
   assert.ok(r.furniture.every((f) => typeof f.label === 'string' && f.size.length === 3));
   assert.ok(r.furniture.some((f) => f.label === 'bed') && r.furniture.some((f) => f.label === 'couch'));
-  assert.ok(r.spawn.candidates > 50);
-  assert.ok(r.spawn.byFloor.length === 2 && r.spawn.byFloor[1] > 0, 'candidates on both floors');
   assert.ok(r.nav.cells > 0 && r.nav.startCell);
   assert.ok(typeof r.buildMs === 'number');
   assert.deepEqual(new WorldCore().report(), { v: 1, built: false });
@@ -546,13 +400,11 @@ test('dev overlay edges (pure): every occluder box, door frames by state, pocket
   const max = 256 * EDGE_VERTS_PER_BOX + 512;
   const pos = new Float32Array(max * 3), col = new Float32Array(max * 3);
   const n = writeOverlayEdges(L, pos, col, 256, max);
-  assert.equal(L.curtains.length, 1, 'the open hallway door into unmapped space has a curtain (v0.4.1)');
-  const nb = L.boxes.length + L.curtains.length;
+  const nb = L.boxes.length;
   assert.equal(n, nb * EDGE_VERTS_PER_BOX + L.doors.length * 8 + L.pockets * 8);
   assert.equal(n % 2, 0);
   const colorAt = (i) => [col[3 * i], col[3 * i + 1], col[3 * i + 2]].map((v) => Math.round(v * 100) / 100);
   const doorStart = nb * EDGE_VERTS_PER_BOX;
-  assert.deepEqual(colorAt(doorStart - 1), OVERLAY_COLOR.curtain.map((v) => Math.round(v * 100) / 100), 'curtain edges last');
   assert.deepEqual(colorAt(doorStart), OVERLAY_COLOR.doorOpen.map((v) => Math.round(v * 100) / 100));
   assert.deepEqual(colorAt(doorStart + 8), OVERLAY_COLOR.doorClosed.map((v) => Math.round(v * 100) / 100));
   assert.deepEqual(colorAt(n - 1), OVERLAY_COLOR.pocket.map((v) => Math.round(v * 100) / 100));
@@ -566,16 +418,15 @@ test('dev overlay edges (pure): every occluder box, door frames by state, pocket
   assert.equal(writeOverlayEdges(null, pos, col, 256, max), 0);
 });
 
-test('findSpawn with its tier log, raycast and floorY allocate nothing in world code (sampling heap profiler)', async () => {
+test('raycast and floorY allocate nothing in world code (sampling heap profiler)', async () => {
   const w = new WorldCore();
   w.build(userHouse().build(), { x: 0, z: 0 });
-  const out = { x: 0, z: 0 }, h = hit();
+  const h = hit();
   const run = (n) => {
     for (let i = 0; i < n; i++) {
       w.update(0, i * 400);
-      w.findSpawn(0, 0, Math.cos(i), Math.sin(i), 3, out);
       w.raycast(0, 1.5, 0, Math.cos(i), -0.1, Math.sin(i), 20, h);
-      w.floorY(out.x, out.z);
+      w.floorY(Math.cos(i) * 3, Math.sin(i) * 3);
     }
   };
   run(20000); // past JIT tiering: interpreted and baseline code box doubles
@@ -597,67 +448,6 @@ test('findSpawn with its tier log, raycast and floorY allocate nothing in world 
   };
   walk(profile.head);
   assert.ok(bytes < 2048, `world code allocated ~${bytes} bytes in 10,000 rounds at ${sites.join(', ')}`);
-  assert.equal(w.spawner.finds.reduce((a, b) => a + b, 0), 30000);
   assert.ok((NAV_INSIDE | NAV_WALK) > 0);
 });
 
-// ---------------------------------------------------------------- spawns: 3.5 m floor, in-view last resort, tier per find
-
-test('spawns are never within 3.5 m of the player, whatever minDist asks', () => {
-  const w = new WorldCore();
-  w.build(house(), { x: 0, z: 0 });
-  const out = { x: 0, z: 0 };
-  let found = 0;
-  for (let k = 0; k < 40; k++) {
-    w.update(0, k * 11000);
-    const a = k * 0.9;
-    if (!w.findSpawn(0, 0, Math.cos(a), Math.sin(a), 1.0, out)) continue;
-    found++;
-    assert.ok(Math.hypot(out.x, out.z) >= 3.5 - 1e-6, `spawn ${k} ${Math.hypot(out.x, out.z).toFixed(2)} m away`);
-    assert.equal(w.spawner.lastX, out.x);
-    assert.equal(w.spawner.lastZ, out.z);
-    assert.ok(w.spawner.lastTier >= 1 && w.spawner.lastTier <= 4);
-  }
-  assert.ok(found >= 30, `${found} of 40`);
-  assert.equal(w.findSpawn(0, 0, 1, 0, 30, out), false);
-  assert.ok(Number.isNaN(w.spawner.lastX) && w.spawner.lastTier === 0, 'a failed find clears the last point');
-});
-
-test('in view (±100°) only as a last resort: after 4 empty finds in a row, the most peripheral point, then the wait starts again', () => {
-  // one bare 7 × 6 m room, the player in a corner facing into it: every candidate is in view
-  const r = [[0, 0], [7, 0], [7, 6], [0, 6]];
-  const b = new SnapshotBuilder();
-  b.floor(r, 0).ceiling(r, 2.5);
-  for (let i = 0; i < 4; i++) b.wall(r[i][0], r[i][1], r[(i + 1) % 4][0], r[(i + 1) % 4][1], 0, 2.5, { extend: 0.05 });
-  const w = new WorldCore();
-  w.build(b.build(), { x: 0.7, z: 0.7 });
-  assert.ok(w.spawner.count > 10 && w.report().spawn.fromStart.visible === w.spawner.count, 'nothing hides');
-  const out = { x: 0, z: 0 };
-  const vx = Math.SQRT1_2, vz = Math.SQRT1_2;
-  const angle = () => (Math.acos(((out.x - 0.7) * vx + (out.z - 0.7) * vz) / Math.hypot(out.x - 0.7, out.z - 0.7)) * 180) / Math.PI;
-  /** @type {boolean[]} */ const got = [];
-  for (let k = 0; k < 10; k++) {
-    w.update(0, k * 11000);
-    got.push(w.findSpawn(0.7, 0.7, vx, vz, 3.5, out));
-    if (got[k]) {
-      assert.equal(w.spawner.lastTier, 4, 'the in-view tier');
-      assert.ok(Math.hypot(out.x - 0.7, out.z - 0.7) >= 3.5);
-      assert.ok(angle() > 40, `as far from the view direction as the room allows: ${angle().toFixed(0)}°`);
-    }
-  }
-  assert.deepEqual(got, [false, false, false, true, false, false, false, true, false, false], 'every 4th try');
-  const s = w.report().spawn;
-  assert.equal(s.finds.inView, 2);
-  assert.equal(s.finds.none, 8);
-  assert.ok(s.recent.every((e) => e.tier === 4));
-  // turned round: a visible point behind (tier 1) at once, and the streak is cleared
-  assert.ok(w.findSpawn(0.7, 0.7, -1, 0, 3.5, out) || w.findSpawn(0.7, 0.7, -vx, -vz, 3.5, out));
-  assert.equal(w.spawner.failStreak, 0);
-  // a hidden point always wins over the last resort
-  const h = new WorldCore();
-  h.build(house(), { x: 0, z: 0 });
-  for (let k = 0; k < 8; k++) {
-    h.update(0, k * 11000);
-    if (h.findSpawn(0, 0, 3, -2.175, 3.5, out)) assert.notEqual(h.spawner.lastTier, 4);
-  }
-});

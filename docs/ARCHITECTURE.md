@@ -1,6 +1,6 @@
 # Architecture
 
-Quest 3 mixed-reality tactical FPS. three.js r187 (`WebGLRenderer`, WebGL2) and raw WebXR, plain ES modules, no build step. The full plan is in [PLAN.md](PLAN.md); decisions are in [DECISIONS.md](DECISIONS.md); status is in [FEATURES.md](FEATURES.md).
+Quest 3 mixed-reality in-home boxing simulator (b0.1: the room-scan base; the shooter this document was first written for — weapons, enemies, physics, the look, the watch — was removed from the live build, see DECISIONS.md 2026-12-04 and CONTRACTS.md; sections about those modules describe git history). three.js r187 (`WebGLRenderer`, WebGL2) and raw WebXR, plain ES modules, no build step. The full plan is in [PLAN.md](PLAN.md); decisions are in [DECISIONS.md](DECISIONS.md); status is in [FEATURES.md](FEATURES.md).
 
 ## Rules every module follows
 

@@ -1,7 +1,7 @@
 // Allocation checks for Roam's per-frame paths, in their own file (node --test
 // runs each file in its own process, so V8 sees only the real types here):
-// player tracking, the edge margin, path estimates, the time-sliced spawn
-// search, obstacle cues and RoamSafety, walking a large house. Run with
+// player tracking, the edge margin, path estimates,
+// obstacle cues and RoamSafety, walking a large house. Run with
 // --expose-gc (npm test does).
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
@@ -78,25 +78,3 @@ test('a drift check (once a second in play) allocates little', () => {
   assert.ok(grew / 10000 < 64, `${(grew / 10000).toFixed(1)} B per check`);
 });
 
-test('a spawn search costs little memory even when it runs every frame (the visibility rays box a few doubles)', () => {
-  const b = largeHouse();
-  const w = new WorldCore({ roam: true });
-  w.warmUp();
-  const [px, pz] = b.toWorld(12.5, 5);
-  w.build(b.build(), { x: px, z: pz });
-  w.finishBake();
-  const pl = { head: { x: px, z: pz }, vel: { x: 0, z: 0 }, flatForward: { x: 1, z: 0 } };
-  const out = { x: 0, z: 0 };
-  let k = 0;
-  const frame = () => { const x = px + Math.sin(k * 0.01) * 10, z = pz; pl.head.x = x; pl.head.z = z; w.update(0, k * 14 * 40, null, null); w.spawnRoamFor(pl, out); k++; };
-  for (let n = 0; n < 4000; n++) frame();
-  let grew = Infinity;
-  for (let rep = 0; rep < 3; rep++) {
-    globalThis.gc?.();
-    const before = process.memoryUsage().heapUsed;
-    for (let n = 0; n < 10000; n++) frame();
-    grew = Math.min(grew, process.memoryUsage().heapUsed - before);
-  }
-  assert.ok(grew / 10000 < 400, `${(grew / 10000).toFixed(1)} B per search call`);
-  assert.ok(w.spawner.roamStats.found > 1000, `${w.spawner.roamStats.found} spawns found`);
-});

@@ -1,8 +1,17 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { Session } from 'node:inspector/promises';
-import { AudioEngine, MIX, SOUNDS, roomResponse } from '../../src/audio/AudioEngine.js';
-import { Events } from '../../src/core/Events.js';
+import { AudioEngine, MIX, soundCfg as S, roomResponse } from '../../src/audio/AudioEngine.js';
+
+// The engine ships with an empty table (b0.1); these settings are the test's own.
+const SOUNDS = Object.freeze({
+  thud: S(5, 1.0, 1.5, 1, 0.3, 0.03, false),
+  punch: S(5, 1.0, 1.5, 1, 0.32, 0.03, false),
+  tick: S(1, 0.45, 0.8, 1.2, 0.06, 0.08, false),
+  far: S(5, 0.85, 2.5, 0.85, 0.38, 0.04, true),
+  hit: S(3, 0.8, 1, 1, 0.1, 0.06, true),
+  step: S(2, 0.5, 1, 1.3, 0.06, 0.08, true),
+});
 
 // ── a minimal fake Web Audio API (records what the engine does) ──────────────
 
@@ -99,16 +108,16 @@ class FakeAC {
 
 const ab = (ms) => new ArrayBuffer(ms); // our fake decodes 1000 bytes as 1 s
 const sounds = () => ({
-  glockShot: [ab(600)],
-  akShot: [ab(900), ab(900), ab(900), ab(900), ab(900)],
-  enemyShot: [ab(900), ab(900), ab(900)],
-  impactFlesh: [ab(300), ab(300)],
-  brassS: [ab(200), ab(200)],
+  thud: [ab(600)],
+  punch: [ab(900), ab(900), ab(900), ab(900), ab(900)],
+  far: [ab(900), ab(900), ab(900)],
+  hit: [ab(300), ab(300)],
+  tick: [ab(200), ab(200)],
   step: [ab(250)],
 });
 
 async function ready(o = {}) {
-  const audio = new AudioEngine({ AudioContextClass: FakeAC, ...o });
+  const audio = new AudioEngine({ AudioContextClass: FakeAC, sounds: SOUNDS, ...o });
   const src = sounds();
   await audio.decodeAll(src);
   audio.unlock();
@@ -121,17 +130,17 @@ const cam = (x, y, z, q = { x: 0, y: 0, z: 0, w: 1 }) => ({ position: { x, y, z 
 // ── tests ────────────────────────────────────────────────────────────────────
 
 test('decodeAll decodes every variant from copies (assets keep their bytes), reports progress, skips failures', async () => {
-  const audio = new AudioEngine({ AudioContextClass: FakeAC });
+  const audio = new AudioEngine({ AudioContextClass: FakeAC, sounds: SOUNDS });
   const src = sounds();
   const progress = [];
   await audio.decodeAll(src, (f) => progress.push(f));
   assert.equal(audio.ready, true);
-  assert.equal(audio.buffers.akShot.length, 5);
-  assert.ok(src.akShot.every((b) => b.byteLength === 900), 'original ArrayBuffers are not detached');
+  assert.equal(audio.buffers.punch.length, 5);
+  assert.ok(src.punch.every((b) => b.byteLength === 900), 'original ArrayBuffers are not detached');
   assert.equal(progress.at(-1), 1);
   assert.equal(audio.ctx.state, 'suspended', 'no sound before the gesture');
   // a clip that fails to decode is dropped and logged
-  const b = new AudioEngine({ AudioContextClass: FakeAC });
+  const b = new AudioEngine({ AudioContextClass: FakeAC, sounds: SOUNDS });
   b.ensureContext().failNext = true;
   await b.decodeAll({ dry: [ab(100), ab(100)] });
   assert.equal(b.buffers.dry.length, 1);
@@ -154,14 +163,14 @@ test('graph at load: 8 HRTF + 14 equal-power panners, 2 UI voices, one convolver
 });
 
 test('play: nothing before unlock; one source node per play and no other node; unknown keys refused', async () => {
-  const pre = new AudioEngine({ AudioContextClass: FakeAC });
+  const pre = new AudioEngine({ AudioContextClass: FakeAC, sounds: SOUNDS });
   await pre.decodeAll(sounds());
-  assert.equal(pre.play('akShot', 0, 1, -1), -1);
+  assert.equal(pre.play('punch', 0, 1, -1), -1);
   const { audio, ac } = await ready();
   const nodes = ac.created.length;
   for (let i = 0; i < 300; i++) {
     ac.currentTime += 0.05;
-    audio.play(i % 2 ? 'brassS' : 'impactFlesh', i % 7, 1, -2);
+    audio.play(i % 2 ? 'tick' : 'hit', i % 7, 1, -2);
   }
   const made = ac.created.slice(nodes);
   assert.equal(made.length, 300);
@@ -176,13 +185,13 @@ test('variants never repeat twice running; rate jitter stays within the sound’
   const seen = new Set();
   for (let i = 0; i < 200; i++) {
     ac.currentTime += 1;
-    audio.play('akShot', 0, 1.6, -0.5);
+    audio.play('punch', 0, 1.6, -0.5);
     const s = ac.sources.at(-1);
     assert.notEqual(s.buffer, last);
     last = s.buffer;
     seen.add(s.buffer);
     const r = s.playbackRate.value;
-    assert.ok(Math.abs(r - 1) <= SOUNDS.akShot.jit + 1e-9, `rate ${r}`);
+    assert.ok(Math.abs(r - 1) <= SOUNDS.punch.jit + 1e-9, `rate ${r}`);
   }
   assert.equal(seen.size, 5, 'every variant is used');
 });
@@ -191,7 +200,7 @@ test('distance: speed-of-sound delay, inverse-law settings per sound, air absorp
   const { audio, ac } = await ready();
   audio.update(0, 0, null, { camera: cam(0, 1.6, 0) });
   ac.currentTime = 5;
-  const id = audio.play('enemyShot', 0, 1.6, -6.86);
+  const id = audio.play('far', 0, 1.6, -6.86);
   assert.ok(id >= 0);
   const v = audio.voices[audio.pool.index(id)];
   const s = ac.sources.at(-1);
@@ -201,7 +210,7 @@ test('distance: speed-of-sound delay, inverse-law settings per sound, air absorp
   assert.equal(v.panner.positionZ.value, -6.86);
   assert.ok(Math.abs(v.filter.frequency.value - 20000 * Math.exp(-6.86 / 55)) < 1e-6);
   assert.ok(v.panner.panningModel === 'HRTF', 'enemy shots get an HRTF voice');
-  assert.equal(v.gain.gain.value, SOUNDS.enemyShot.gain);
+  assert.equal(v.gain.gain.value, SOUNDS.far.gain);
   assert.ok(v.send.gain.value > 0, 'room send');
 });
 
@@ -218,7 +227,7 @@ test('occlusion: a blocked line from the head muffles (1.1 kHz) and lowers the s
   assert.equal(calls.length, 1);
   assert.ok(calls[0][0] < 3 && calls[0][0] > 2.9, 'segment ends 5 cm short');
   // your own gun (within 0.75 m) is never tested
-  audio.play('glockShot', 0.3, 1.4, -0.3);
+  audio.play('thud', 0.3, 1.4, -0.3);
   assert.equal(calls.length, 1);
   assert.equal(audio.stats.occluded, 1);
 });
@@ -226,9 +235,9 @@ test('occlusion: a blocked line from the head muffles (1.1 kHz) and lowers the s
 test('stealing fades the old sound for 6 ms (no click) and starts the new one after it', async () => {
   const { audio, ac } = await ready();
   ac.currentTime = 2;
-  for (let i = 0; i < 22; i++) assert.ok(audio.play('brassS', i * 0.1, 0, -1) >= 0);
+  for (let i = 0; i < 22; i++) assert.ok(audio.play('tick', i * 0.1, 0, -1) >= 0);
   const before = ac.sources.slice(-22);
-  const id = audio.play('enemyShot', 0, 1.6, -1);
+  const id = audio.play('far', 0, 1.6, -1);
   assert.ok(id >= 0, 'a gunshot takes a brass voice');
   const stolen = before.find((s) => s.stopAt !== undefined);
   assert.ok(stolen, 'one old source was stopped');
@@ -238,8 +247,8 @@ test('stealing fades the old sound for 6 ms (no click) and starts the new one af
   assert.deepEqual(ev, ['cancel', 'set', 'ramp', 'set']);
   assert.ok(ac.sources.at(-1).startAt >= 2 + MIX.stealFadeS);
   // a quiet brass tick cannot steal from 22 gunshots
-  for (let i = 0; i < 22; i++) audio.play('akShot', 0, 1.5, -0.2);
-  assert.equal(audio.play('brassS', 0, 0, -1), -1);
+  for (let i = 0; i < 22; i++) audio.play('punch', 0, 1.5, -0.2);
+  assert.equal(audio.play('tick', 0, 0, -1), -1);
   assert.ok(audio.pool.drops >= 1);
 });
 
@@ -266,22 +275,6 @@ test('listener: midpoint of the two eye cameras, forward / up from the head quat
   assert.equal(calls[1][0], 'o');
 });
 
-test('bind: enemyShot and enemyHit events play their sounds; unbind stops that', async () => {
-  const { audio, ac } = await ready();
-  const ev = new Events();
-  audio.bind(ev);
-  const n = ac.sources.length;
-  ev.emit('enemyShot', { enemy: 0, x: 2, y: 1.4, z: -4 });
-  ev.emit('enemyHit', { enemy: 0, part: 'torso', damage: 40, x: 2, y: 1.2, z: -4, dx: 0, dy: 0, dz: 1 });
-  assert.equal(ac.sources.length, n + 2);
-  const bufs = ac.sources.slice(-2).map((s) => s.buffer);
-  assert.ok(audio.buffers.enemyShot.includes(bufs[0]));
-  assert.ok(audio.buffers.impactFlesh.includes(bufs[1]));
-  audio.unbind();
-  ev.emit('enemyShot', { enemy: 0, x: 2, y: 1.4, z: -4 });
-  assert.equal(ac.sources.length, n + 2);
-});
-
 test('stop / move use generation-tagged ids; playUI uses the head-locked voices', async () => {
   const { audio, ac } = await ready();
   ac.currentTime = 1;
@@ -290,7 +283,7 @@ test('stop / move use generation-tagged ids; playUI uses the head-locked voices'
   assert.equal(audio.voices[audio.pool.index(id)].panner.positionX.value, 2);
   assert.equal(audio.stop(id), true);
   assert.equal(audio.stop(id), false, 'stale after stop');
-  const u = audio.playUI('dry' in audio.buffers ? 'dry' : 'brassS');
+  const u = audio.playUI('dry' in audio.buffers ? 'dry' : 'tick');
   assert.ok(u >= 0);
   assert.ok(audio.pool.index(u) >= audio.pool.spatialEnd);
   assert.equal(audio.voices[audio.pool.index(u)].panner, null);
@@ -317,7 +310,7 @@ test('play and update allocate nothing in the engine (sampling heap profiler)', 
   const { audio, ac } = await ready();
   const world = { segmentClear: (ax, ay, az, bx, by, bz) => bx < 2 };
   const ctx = { camera: { position: { x: 0, y: 1.6, z: 0 }, quaternion: { x: 0, y: 0.2, z: 0, w: 0.98 }, cameras: [cam(-0.03, 1.6, 0), cam(0.03, 1.6, 0)] }, world };
-  const keys = ['akShot', 'enemyShot', 'brassS', 'impactFlesh', 'step', 'glockShot'];
+  const keys = ['punch', 'far', 'tick', 'hit', 'step', 'thud'];
   for (let i = 0; i < 64; i++) ac.ring.push(new FakeSource(ac));
   REC.on = false;
   const loop = (n) => {

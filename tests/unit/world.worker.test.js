@@ -43,7 +43,7 @@ function nodeWorker() {
 
 function sameWorld(a, b, label) {
   const ra = a.report(), rb = b.report();
-  for (const k of ['counts', 'floors', 'walls', 'doors', 'furniture', 'nav', 'mode', 'virtual', 'zone', 'spawn', 'statics']) {
+  for (const k of ['counts', 'floors', 'walls', 'doors', 'furniture', 'nav', 'mode', 'virtual', 'zone', 'statics']) {
     assert.deepEqual(rb[k], ra[k], `${label}: report.${k}`);
   }
   if (ra.mesh) for (const k of ['tris', 'kept', 'cropped', 'classes', 'upVotePct', 'oneSided', 'covered', 'tiles', 'bvhNodes']) assert.deepEqual(rb.mesh[k], ra.mesh[k], `${label}: mesh.${k}`);
@@ -81,7 +81,7 @@ test('an in-process worker build gives exactly the synchronous world (Roam and s
     assert.equal(b.bakeDone, true, 'the Roam bake ran in the worker');
     assert.equal(b.snapshot, snap, 'the world keeps the caller\'s snapshot object');
     sameWorld(a, b, roam ? 'roam' : 'spot');
-    // spawns and paths from a tracked player: the same answers
+    // paths from a tracked player: the same answers
     const pl = { head: { x: 0.2, z: -0.5 }, vel: { x: 0, z: 0 }, flatForward: { x: 1, z: 0 }, valid: true };
     a.update(0.014, 0, null, { player: pl });
     b.update(0.014, 0, null, { player: pl });
@@ -90,13 +90,6 @@ test('an in-process worker build gives exactly the synchronous world (Roam and s
       assert.equal(b.pathFromPlayer(x, z), a.pathFromPlayer(x, z));
       assert.equal(b.edgeMargin(x, z), a.edgeMargin(x, z));
       assert.equal(b.floorY(x, z), a.floorY(x, z));
-    }
-    const oa = { x: 0, z: 0 }, ob = { x: 0, z: 0 };
-    for (let i = 0; i < 6; i++) {
-      const ra = roam ? a.spawnRoamFor(pl, oa) : (a.findSpawn(0.2, -0.5, 1, 0, 3, oa) ? 1 : 0);
-      const rb = roam ? b.spawnRoamFor(pl, ob) : (b.findSpawn(0.2, -0.5, 1, 0, 3, ob) ? 1 : 0);
-      assert.equal(rb, ra);
-      if (ra === 1) assert.deepEqual(ob, oa);
     }
     assert.ok(T.worst < 1, `main-thread update ${T}`);
     assert.ok(b.stats.applyMaxMs < 1, `apply step ${b.stats.applyMaxMs} ms`);

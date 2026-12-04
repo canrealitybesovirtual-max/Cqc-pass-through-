@@ -1,7 +1,8 @@
 // @ts-check
 /**
  * The world without three.js (pure, so Node tests cover all of it): layout,
- * analytic shapes, nav grid and spawn finder. `World.js` adds the occluder mesh.
+ * analytic shapes, nav grid, the global mesh (BVH, occluder tiles, static
+ * collider geometry). `World.js` adds the occluder mesh.
  *
  * Built once per session (behind the "Get ready" panel) from a SpaceSnapshot;
  * never rebuilt during play (a reference-space realign rebuilds behind a
@@ -13,23 +14,21 @@
  *   plane, the grid never cropped (a house larger than the capacity at 0.10 m
  *   gets coarser cells), rooms + door graph + door distance fields + the edge
  *   margin (`RoamIndex`, baked in slices by `update()` within `bakeBudgetMs`,
- *   or at once with `finishBake()`), spawn candidates in every room, and a
- *   time-sliced spawn search from the player's current position
- *   (`spawnRoam`). `nav.pathDistance` then answers from the player's
- *   position, which `update()` tracks from `ctx.player.head`.
+ *   or at once with `finishBake()`). `nav.pathDistance` then answers from the
+ *   player's position, which `update()` tracks from `ctx.player.head`.
  * - **Spot** (stationary, the v0.2 mode): the player zone (r + 1.2 m) is
- *   blocked, interior walls face the start point, spawns need 4 m of path
- *   beyond the zone edge.
+ *   blocked, interior walls face the start point.
+ *
+ * b0.1 (the boxing pivot): the enemy spawner, the path planner and the door
+ * curtains were removed with the shooter (git history, branch `wip`).
  */
 
 import { WALL_T, buildLayout, floorHeightAt, scannedSideVote } from './Layout.js';
 import { NAV_DOOR, NAV_FURN, NAV_HIDDEN, NAV_INSIDE, NAV_IWALL, NAV_OBST, NAV_POCKET, NAV_SHIELD, NAV_VIRTUAL, NAV_WALK, NAV_WALL, NAV_ZONE, NavGrid } from './NavGrid.js';
 import { ROAM, RoamIndex } from './Roam.js';
-import { PathPlanner } from './PathPlanner.js';
 import { ShapeSet } from './Shapes.js';
 import { normalizeSnapshot } from './Snapshot.js';
 import { SnapshotBuilder } from './SnapshotBuilder.js';
-import { SpawnFinder } from './Spawner.js';
 import { transformPointXZ, transformSnapshot } from './Realign.js';
 import { pointInPolygon } from '../util/geom2d.js';
 import { MeshBVH } from './MeshBVH.js';
@@ -39,7 +38,7 @@ import { attachRaw, globalRawMesh, rawOf } from './Snapshot.js';
 import { scanFromSnapshot } from './ScanSynth.js';
 import { CopyJob, commitScalars, exportCore } from './WorldState.js';
 
-/** Enemy radius 0.25 m + 0.03 m (PLAN §9). */
+/** Walking agent radius 0.25 m + 0.03 m (PLAN §9; from the shooter's enemies, kept for the nav grid). */
 export const AGENT_CLEARANCE = 0.28;
 /** Clearance needed inside a carved door gap: a 0.6 m frame passes (PLAN §6.2 warns below 0.62 m). */
 export const DOOR_CLEARANCE = 0.24;
@@ -57,26 +56,13 @@ const WALL_BLOCK_BELOW = 1.0;
 export const NAV_CAPACITY = 131072;
 /** Coarsest cell a huge house may get (m). */
 const MAX_CELL = 0.25;
-/** Spawn: the roam search's share of a frame (ms). */
-export const SPAWN_BUDGET_MS = 0.5;
-/** After this many roam searches in a row found nothing, one frame-capped classic find() is tried. */
-const ROAM_FALLBACK_AFTER = 3;
-
 const now = () => (typeof performance !== 'undefined' ? performance.now() : Date.now());
 
 /**
- * v0.4.1 unscanned space and door curtains:
- * - a room is behind the real walls when its cells' scanned-side votes sum below zero (up to `voteCells` cells
- *   sampled per room); its cells and every pocket cell get NAV_HIDDEN;
- * - hidden cells within `pocketR` of a curtained door, on its far side, may hold a spawn (NAV_POCKET);
- * - a curtain is a 2 cm depth-only box on the far face of the door's wall, `curtainPad` wider than the
- *   door each side (into the jambs) and up into the lintel;
- * - the curtains stand down while the player's head is in hidden space or within `pastFront` of a curtain's
- *   plane (leaning through the door): at most `maxCurtains`.
+ * v0.4.1 unscanned space: a room is behind the real walls when its cells' scanned-side votes sum below zero (up to
+ * `voteCells` cells sampled per room); its cells and every pocket cell get NAV_HIDDEN.
  */
-export const HIDDEN = Object.freeze({ voteCells: 48, pocketR: 2.2, curtainPad: 0.06, curtainT: 0.02, pastFront: 0.12, pastSide: 0.4, maxCurtains: 32 });
-/** Floats per curtain in `curtainData`: centre x, z, hidden-side normal x, z, along x, z, half width. */
-const CURTAIN_STRIDE = 7;
+export const HIDDEN = Object.freeze({ voteCells: 48 });
 
 /** Async build phases (`world.buildPhase`). */
 export const BUILD = Object.freeze({ IDLE: 0, WORKING: 1, COPY: 2, COMMIT: 3, UPLOAD: 4 });
@@ -94,13 +80,13 @@ export const SYNC_MESH_MAX_TRIS = 20000;
 export class WorldCore {
   /**
    * @param {{ navCapacity?: number, maxShapes?: number, seed?: number, agentClearance?: number, roam?: boolean,
-   *   bakeBudgetMs?: number, spawnBudgetMs?: number, clock?: () => number, mesh?: boolean, syncMeshMaxTris?: number }} [o]
+   *   bakeBudgetMs?: number, clock?: () => number, mesh?: boolean, syncMeshMaxTris?: number }} [o]
    *   mesh: use the snapshot's global mesh (default true); syncMeshMaxTris: see SYNC_MESH_MAX_TRIS
    *   roam: the default build mode (WorldCore: false, the stationary build; World: true);
-   *   bakeBudgetMs: Roam bake per update() (ms); spawnBudgetMs: roam spawn search per spawnRoam() call (ms)
+   *   bakeBudgetMs: Roam bake per update() (ms)
    */
   constructor({ navCapacity = NAV_CAPACITY, maxShapes = 512, seed = 0x2545f491, agentClearance = AGENT_CLEARANCE, roam = false,
-    bakeBudgetMs = ROAM.bakeBudgetMs, spawnBudgetMs = SPAWN_BUDGET_MS, clock = now, mesh = true, syncMeshMaxTris = SYNC_MESH_MAX_TRIS } = {}) {
+    bakeBudgetMs = ROAM.bakeBudgetMs, clock = now, mesh = true, syncMeshMaxTris = SYNC_MESH_MAX_TRIS } = {}) {
     /** The constructor options a worker core needs to match this one (capacities, seed). */
     this.config = { navCapacity, maxShapes, seed, agentClearance, roam, mesh };
     /**
@@ -110,7 +96,6 @@ export class WorldCore {
     this.syncMeshMaxTris = syncMeshMaxTris;
     this.nav = new NavGrid(navCapacity);
     this.shapes = new ShapeSet(maxShapes);
-    this.spawner = new SpawnFinder({ seed });
     this.agentClearance = agentClearance;
     /** Default build mode: Roam (whole house) or the stationary spot build. */
     this.roam = roam;
@@ -119,25 +104,7 @@ export class WorldCore {
     /** Rooms, door graph, door fields, edge margin, player tracking (Roam builds). */
     this.roamIndex = new RoamIndex(this.nav, { clock });
     this.bakeBudgetMs = bakeBudgetMs;
-    this.spawnBudgetMs = spawnBudgetMs;
     this.clock = clock;
-    /** Roam searches in a row that found nothing. */
-    this.roamFailStreak = 0;
-    /** spawnRoam's inputs: head x, z, velocity x, z, view x, z. */
-    this._spawnIn = new Float64Array(6);
-    /**
-     * v0.4.1: the door curtains stand (the player is in scanned space): enemies in NAV_HIDDEN cells are not
-     * drawn, cannot be seen by the spawner's test and never engage. False while the player's head is in hidden
-     * space or leaning through a curtained door (`trackCurtains`, every frame).
-     */
-    this.curtainsOn = true;
-    /** Curtain planes for trackCurtains (CURTAIN_STRIDE floats each) and their count. */
-    this.curtainData = new Float64Array(HIDDEN.maxCurtains * CURTAIN_STRIDE);
-    this.curtainCount = 0;
-    /** trackCurtains' head (x, z), the nav cell it last decided in, and its limits (−pastFront, pastSide). */
-    this._curtainP = new Float64Array(2);
-    this._curtainCell = -2;
-    this._curtainK = Float64Array.of(-HIDDEN.pastFront, HIDDEN.pastSide);
     /** Rooms the last build found behind the real walls (unscanned). */
     this.hiddenRooms = 0;
     /** The last build was skipped (Roam, same snapshot and doors, only the start moved). */
@@ -163,8 +130,8 @@ export class WorldCore {
     this.stats = {
       buildMs: 0, floors: 0, walls: 0, inferredWalls: 0, doors: 0, closedDoors: 0, passableDoors: 0, pockets: 0,
       furniture: 0, shapes: 0, droppedShapes: 0,
-      cells: 0, walkable: 0, regions: 0, spawnCandidates: 0, doorSpawnCandidates: 0, pocketSpawnCandidates: 0,
-      rooms: 0, cell: 0.1, builds: 0, skippedBuilds: 0, realigns: 0, hiddenRooms: 0, curtains: 0, hiddenPocketCells: 0,
+      cells: 0, walkable: 0, regions: 0,
+      rooms: 0, cell: 0.1, builds: 0, skippedBuilds: 0, realigns: 0, hiddenRooms: 0,
       meshTris: 0, meshMs: 0, bvhMs: 0, workerBuilds: 0, workerMs: 0, applyFrames: 0, applyMaxMs: 0,
       /** Worst main-thread step per apply phase (ms). */
       applyPhaseMs: { copy: 0, commit: 0, upload: 0 },
@@ -248,7 +215,6 @@ export class WorldCore {
     this.start.z = sz;
     this.start.r = r;
     this.roamOn = roam;
-    this.roamFailStreak = 0;
 
     const L = buildLayout(snap, { x: sx, z: sz }, { doorOpen: opts && opts.doors ? opts.doors : null, interiorSlab: roam ? 'centred' : 'player' });
     this.doorOpen.length = 0;
@@ -271,12 +237,9 @@ export class WorldCore {
       this.roamIndex.build(L);
       if (L.virtual) this.roamIndex.skipEdge(); // a virtual room has no map edge
       this.nav.pathSource = this.roamIndex;
-      this.spawner.buildRoam(this.nav);
     } else {
       this.roamIndex.clear();
-      this.spawner.build(this.nav, r, { allowVirtual: L.virtual });
     }
-    if (this.spawner.virtualFallback) notes.push('no spawn point on mapped floor: virtual floor used');
 
     const s = this.stats;
     s.floors = L.virtual ? L.floors.length : L.mappedFloors;
@@ -297,39 +260,26 @@ export class WorldCore {
     s.walkable = this.nav.walkableCount;
     s.regions = this.nav.regionCount;
     s.hiddenRooms = this.hiddenRooms;
-    s.curtains = L.curtains ? L.curtains.length : 0;
-    s.spawnCandidates = this.spawner.count;
-    s.doorSpawnCandidates = this.spawner.doorCount;
-    s.pocketSpawnCandidates = this.spawner.pocketCount;
     s.rooms = roam ? this.roamIndex.roomCount : 0;
     s.cell = this.nav.cell;
     s.builds++;
     s.notes = notes;
     s.buildMs = now() - t0;
-    this.indexCurtains();
     this.built = true;
     return true;
   }
 
   /**
-   * v0.4.1, after the nav bake: unscanned space and the door curtains.
+   * v0.4.1, after the nav bake: unscanned space.
    * 1. Pocket cells are hidden. Every room (4-connected floor component between walls and doors) votes with
    *    up to HIDDEN.voteCells of its cells (`scannedSideVote`: is the first real wall plane met in 8 directions
    *    seen from its front or its back?); a room seen from behind the real walls that also reaches the map's
    *    open edge (an inferred wall, or no floor and no real wall) is unscanned: NAV_HIDDEN.
-   *    (The user's house: the living room's 4-point floor rectangle also covered the space behind its three
-   *    doors and a closed corner behind two of its walls; v0.4 spawned five of six enemies there, in plain view
-   *    through the doors, where the real house has other walls.)
-   * 2. Each open door with scanned floor on one side and hidden (or no) floor on the other gets a curtain on the
-   *    far face of its wall (`layout.curtains`), and the hidden cells within HIDDEN.pocketR of it on that side may
-   *    hold a spawn (NAV_POCKET): an enemy there is out of sight until he walks in through the real door.
    * Build time (allocates).
    * @param {import('./Layout.js').Layout} L @param {string[]} notes
    */
   markHidden(L, notes) {
     const nav = this.nav, n = nav.count, fl = nav.flags;
-    /** @type {import('./Layout.js').Box[]} */ const curtains = [];
-    L.curtains = curtains;
     this.hiddenRooms = 0;
     for (let i = 0; i < n; i++) if ((fl[i] & NAV_POCKET) !== 0) fl[i] |= NAV_HIDDEN;
     let realWalls = 0;
@@ -366,109 +316,7 @@ export class WorldCore {
       for (let r = 1; r <= rooms; r++) if (vote[r] < 0 && edge[r] && walkedIn[r] < 3) { hid[r] = 1; this.hiddenRooms++; }
       if (this.hiddenRooms) for (let i = 0; i < n; i++) if (hid[room[i]]) fl[i] |= NAV_HIDDEN;
     }
-    // where a probe point stands: 2 scanned floor, 1 hidden floor, 0 no floor
-    const status = (/** @type {number} */ x, /** @type {number} */ z) => {
-      const i = nav.index(x, z);
-      if (i < 0 || (fl[i] & NAV_INSIDE) === 0) return 0;
-      return (fl[i] & NAV_HIDDEN) !== 0 ? 1 : 2;
-    };
-    const side = (/** @type {import('./Layout.js').Door} */ d, /** @type {number} */ sg) => {
-      let best = 0;
-      for (const r of [0.45, 0.7, 0.95]) {
-        const st = status(d.cx + d.nx * r * sg, d.cz + d.nz * r * sg);
-        if (st === 2) return 2;
-        if (st === 1) best = 1;
-      }
-      return best;
-    };
-    let pockets = 0;
-    for (const d of L.doors) {
-      if (!d.open || d.walls === 0 || curtains.length >= HIDDEN.maxCurtains) continue;
-      const f = side(d, 1), b = side(d, -1);
-      if ((f === 2) === (b === 2)) continue; // scanned on both sides, or on neither
-      const sg = f === 2 ? -1 : 1, hx = d.nx * sg, hz = d.nz * sg;
-      // the far face of the door's wall slab(s), measured from the door centre toward the hidden side
-      let far = 0.03, top = d.y1;
-      for (let k = 0; k < d.wallIds.length; k++) {
-        const w = L.walls[d.wallIds[k]], off = d.offsets[k];
-        const s0 = w.centred ? -WALL_T / 2 - off : -WALL_T - off, s1 = w.centred ? WALL_T / 2 - off : -off;
-        const kk = w.nx * hx + w.nz * hz >= 0 ? 1 : -1;
-        far = Math.max(far, kk * s0, kk * s1);
-        top = Math.max(top, w.y1);
-      }
-      if (far > 0.4) far = 0.4;
-      const t = HIDDEN.curtainT / 2, half = d.width / 2 + HIDDEN.curtainPad;
-      curtains.push({
-        cx: d.cx + hx * (far + t), cz: d.cz + hz * (far + t), c: d.tx, s: d.tz, hx: half, hz: t,
-        y0: d.y0 - 0.02, y1: Math.max(d.y1, Math.min(d.y1 + HIDDEN.curtainPad, top)), label: 'curtain', kind: 'curtain', face: 0,
-        jamb0: false, jamb1: false, lintel: false, sill: false, navBlock: false, source: 'curtain', wall: -1,
-        nx: hx, nz: hz, door: d.id,
-      });
-      // spawn room right behind it: hidden floor within pocketR, on the far side
-      if (b === 1 || f === 1) {
-        const R = HIDDEN.pocketR, R2 = R * R;
-        const ix0 = Math.max(0, Math.floor((d.cx - R - nav.ox) * nav.inv)), ix1 = Math.min(nav.w - 1, Math.floor((d.cx + R - nav.ox) * nav.inv));
-        const iz0 = Math.max(0, Math.floor((d.cz - R - nav.oz) * nav.inv)), iz1 = Math.min(nav.h - 1, Math.floor((d.cz + R - nav.oz) * nav.inv));
-        for (let iz = iz0; iz <= iz1; iz++) {
-          for (let ix = ix0; ix <= ix1; ix++) {
-            const i = iz * nav.w + ix;
-            if ((fl[i] & (NAV_HIDDEN | NAV_INSIDE)) !== (NAV_HIDDEN | NAV_INSIDE) || (fl[i] & NAV_POCKET) !== 0) continue;
-            const dx = nav.centerX(i) - d.cx, dz = nav.centerZ(i) - d.cz;
-            if (dx * dx + dz * dz > R2 || dx * hx + dz * hz < far + 0.2) continue;
-            fl[i] |= NAV_POCKET;
-            pockets++;
-          }
-        }
-      }
-    }
-    if (this.hiddenRooms) notes.push(`${this.hiddenRooms} room(s) behind the real walls: unscanned, hidden (spawns only next to their doors)`);
-    if (curtains.length) notes.push(`${curtains.length} door curtain(s): enemies beyond a door into unscanned space stay hidden until they walk through`);
-    this.stats.hiddenPocketCells = pockets;
-  }
-
-  /** The curtains' planes for trackCurtains (build and commit; allocation-free). */
-  indexCurtains() {
-    const C = this.layout && this.layout.curtains ? this.layout.curtains : [], D = this.curtainData;
-    const m = Math.min(C.length, HIDDEN.maxCurtains);
-    for (let k = 0; k < m; k++) {
-      const c = /** @type {any} */ (C[k]), o = k * CURTAIN_STRIDE;
-      D[o] = c.cx; D[o + 1] = c.cz; D[o + 2] = c.nx; D[o + 3] = c.nz; D[o + 4] = c.c; D[o + 5] = c.s; D[o + 6] = c.hx;
-    }
-    this.curtainCount = m;
-    this.curtainsOn = true;
-    this._curtainCell = -2;
-  }
-
-  /**
-   * Curtains on or off for the player's head (allocation-free; the planes are looked at only when the head
-   * enters another nav cell): off while the head stands on a hidden cell, or has reached a curtain's plane
-   * (within HIDDEN.pastFront of it, inside its width + pastSide): from there a curtain would hide the scanned
-   * room the player looks back into.
-   * @param {{ x: number, z: number }} h
-   */
-  trackCurtains(h) {
-    const P = this._curtainP;
-    P[0] = h.x; P[1] = h.z;
-    this.curtainStep();
-  }
-
-  /** trackCurtains' work on `_curtainP`. */
-  curtainStep() {
-    if (this.curtainCount === 0) { this.curtainsOn = true; return; }
-    const nav = this.nav, P = this._curtainP, x = P[0], z = P[1];
-    const ix = Math.floor((x - nav.ox) * nav.inv), iz = Math.floor((z - nav.oz) * nav.inv);
-    const inGrid = ix >= 0 && iz >= 0 && ix < nav.w && iz < nav.h;
-    const i = inGrid ? iz * nav.w + ix : -1;
-    if (i === this._curtainCell) return;
-    this._curtainCell = i;
-    let on = !(i >= 0 && (nav.flags[i] & NAV_HIDDEN) !== 0);
-    const D = this.curtainData, front = this._curtainK[0], sideK = this._curtainK[1];
-    for (let k = 0; k < this.curtainCount && on; k++) {
-      const o = k * CURTAIN_STRIDE, dx = x - D[o], dz = z - D[o + 1];
-      const along = dx * D[o + 2] + dz * D[o + 3], lat = dx * D[o + 4] + dz * D[o + 5];
-      if (along > front && along < 3 && (lat < 0 ? -lat : lat) < D[o + 6] + sideK) on = false;
-    }
-    this.curtainsOn = on;
+    if (this.hiddenRooms) notes.push(`${this.hiddenRooms} room(s) behind the real walls: unscanned, hidden`);
   }
 
   /**
@@ -607,7 +455,7 @@ export class WorldCore {
 
   /**
    * `build` in the world worker: the layout, nav grid, Roam bake (all of it),
-   * spawn candidates, the mesh prep, BVH, occluder tiles and static colliders
+   * the mesh prep, BVH, occluder tiles and static colliders
    * run there; `update()` then copies the result into this world's own arrays
    * within `applyBudgetMs` a frame (0.5 ms), commits it in one step (the world
    * switches over atomically: until then every query answers from the previous
@@ -820,7 +668,6 @@ export class WorldCore {
       applyMaxMs: s0.applyMaxMs, applyPhaseMs: s0.applyPhaseMs };
     const st = r.state;
     commitScalars(this, st.meta);
-    this.indexCurtains();
     Object.assign(this.stats, keep);
     this.stats.builds++;
     this.stats.workerBuilds++;
@@ -841,7 +688,6 @@ export class WorldCore {
     this.lastPrepped = null;
     this.snapshot = P.snapshot;
     this.skipped = false;
-    this.roamFailStreak = 0;
     this.built = true;
     const gm = P.snapshot && P.snapshot.globalMesh;
     if (r.record && gm && typeof gm === 'object') Object.assign(gm, r.record); // the session record's copy of the mesh
@@ -894,7 +740,7 @@ export class WorldCore {
     b.top('table', 2.5, 1.2, 0.6, 0.4, 0.75, 0.2).box('table', 2.5, 1.2, 0.6, 0.4, 0, 0.75, { yaw: 0.2 });
     b.top('bed', 7, 3, 0.9, 0.8, 0.55).box('bed', 7, 3, 0.9, 0.8, 0, 0.55).box(null, 4.5, 3.5, 0.2, 0.3, 0, 1.6, { zUp: true });
     const [x, z] = b.toWorld(1.5, 2);
-    const out = { x: 0, z: 0 }, hit = { dist: 0, x: 0, y: 0, z: 0, nx: 0, ny: 0, nz: 0, kind: '', surface: '', enemy: -1, part: '' };
+    const hit = { dist: 0, x: 0, y: 0, z: 0, nx: 0, ny: 0, nz: 0, kind: '', surface: '', enemy: -1, part: '' };
     const snap = b.build();
     // the same house with a synthetic scan (the mesh paths: prep, BVH, statics, mesh rays)
     const snapM = b.build();
@@ -911,11 +757,9 @@ export class WorldCore {
         this.finishBake();
         this.roamIndex.trackPlayer(x, z);
         this.edgeMargin(x, z);
-        for (let i = 0; i < 4; i++) this.spawnRoam(x + i * 0.3, z, 0.4, 0, 1, 0, out);
-        const pl = { head: { x, z }, vel: { x: 0.3, z: 0 }, flatForward: { x: 1, z: 0 } };
-        for (let i = 0; i < 4; i++) { pl.head.x = x - i * 0.3; this.spawnRoamFor(pl, out); this.update(0.014, i * 14, null, { player: pl }); }
+        const pl = { head: { x, z } };
+        for (let i = 0; i < 4; i++) { pl.head.x = x - i * 0.3; this.update(0.014, i * 14, null, { player: pl }); }
       }
-      this.findSpawn(x, z, 1, 0, 3, out);
       for (let i = 0; i < 64; i++) {
         this.raycast(x, 1.5, z, Math.cos(i), -0.1 - (i & 3) * 0.2, Math.sin(i), 20, hit);
         this.segmentClear(x, 1.5, z, x + Math.cos(i) * 4, 0.6, z + Math.sin(i) * 4);
@@ -1108,20 +952,6 @@ export class WorldCore {
     return this.built ? this.statics : null;
   }
 
-  /**
-   * A spawn point out of the player's view, path-reachable, ≥ minDist away,
-   * preferring the far side of a door (see Spawner.js).
-   * @param {number} fromX @param {number} fromZ player head
-   * @param {number} viewDirX @param {number} viewDirZ horizontal view direction
-   * @param {number} minDist
-   * @param {{ x: number, z: number }} out
-   */
-  findSpawn(fromX, fromZ, viewDirX, viewDirZ, minDist, out) {
-    if (!this.roamOn) return this.spawner.find(this, fromX, fromZ, viewDirX, viewDirZ, minDist, out, this.time);
-    this.roamIndex.trackPlayer(fromX, fromZ); // Roam: tiers and paths relative to where the player is now
-    return this.spawner.find(this, fromX, fromZ, viewDirX, viewDirZ, minDist, out, this.time, this.roamIndex);
-  }
-
   /** Floor height under (x, z). @param {number} x @param {number} z */
   floorY(x, z) {
     const i = this.nav.index(x, z);
@@ -1141,16 +971,7 @@ export class WorldCore {
   }
 
   /**
-   * A path planner on this world's grid. Create it at load; it stays valid
-   * across rebuilds (a rebuild cancels its searches).
-   * @param {ConstructorParameters<typeof PathPlanner>[1]} [opts]
-   */
-  createPlanner(opts) {
-    return new PathPlanner(this.nav, opts);
-  }
-
-  /**
-   * Time for the spawn memory; in Roam also the bake slice (within
+   * The worker build's apply steps; in Roam also the bake slice (within
    * `bakeBudgetMs`, until done) and the player tracking (`ctx.player.head`,
    * last frame's pose: the world system runs before the player system).
    * Allocation-free.
@@ -1163,9 +984,8 @@ export class WorldCore {
     this.time = t * 0.001;
     if (this.buildPhase !== BUILD.IDLE) this.buildStep(t);
     if (!this.built || this.buildPhase === BUILD.COPY) return;
-    const p = ctx && ctx.player;
-    if (p && p.valid !== false) this.trackCurtains(p.head);
     if (!this.roamOn) return;
+    const p = ctx && ctx.player;
     const R = this.roamIndex;
     if (R.baking) R.step(this.bakeBudgetMs);
     if (p && p.valid !== false) R.track(p.head);
@@ -1206,67 +1026,6 @@ export class WorldCore {
     return this.nav.pathDistance(x, z);
   }
 
-  /**
-   * Roam spawn point (CONTRACTS findSpawn, for a walking player): resumes the
-   * time-sliced search for at most `spawnBudgetMs` per call. Never in the
-   * player's room(s), ≥ 3.5 m from the head and from the head in 1 s
-   * (velocity), 5–30 m of path through the doors, hidden from the eyes. When
-   * three searches in a row find nothing (a one-room house, everything in
-   * view), one classic find() (tiers 3 → 2 → 1 → in-view last resort, by room)
-   * is tried. In a spot build this is findSpawn.
-   * @param {number} hx @param {number} hz head
-   * @param {number} vx @param {number} vz horizontal head velocity (m/s)
-   * @param {number} fx @param {number} fz horizontal view direction
-   * @param {{ x: number, z: number }} out
-   * @returns {number} 1 found (out written), 2 still searching (call again next frame), 0 nothing this time
-   */
-  spawnRoam(hx, hz, vx, vz, fx, fz, out) {
-    const A = this._spawnIn;
-    A[0] = hx; A[1] = hz; A[2] = vx; A[3] = vz; A[4] = fx; A[5] = fz;
-    return this.spawnRoamStep(out);
-  }
-
-  /**
-   * spawnRoam for a player object (head, vel, flatForward or forward): the
-   * per-frame form, reading fields so no doubles are passed (nothing boxed).
-   * @param {{ head: { x: number, z: number }, vel?: { x: number, z: number }, flatForward?: { x: number, z: number }, forward?: { x: number, z: number } }} p
-   * @param {{ x: number, z: number }} out
-   * @returns {number} 1 found, 2 still searching, 0 nothing this time
-   */
-  spawnRoamFor(p, out) {
-    const A = this._spawnIn, v = p.vel, f = p.flatForward || p.forward;
-    A[0] = p.head.x; A[1] = p.head.z;
-    A[2] = v ? v.x : 0; A[3] = v ? v.z : 0;
-    A[4] = f ? f.x : 0; A[5] = f ? f.z : 0;
-    return this.spawnRoamStep(out);
-  }
-
-  /** @param {{ x: number, z: number }} out @returns {number} */
-  spawnRoamStep(out) {
-    const A = this._spawnIn;
-    if (!this.roamOn) return this.findSpawn(A[0], A[1], A[4], A[5], 3.5, out) ? 1 : 0;
-    const R = this.roamIndex, S = this.spawner;
-    if (!R.fieldsReady) return 2; // the door fields are still baking (the first second of a session)
-    R.px = A[0]; R.pz = A[1];
-    R.trackStep();
-    const aim = S.aim;
-    aim[0] = A[0]; aim[1] = A[1]; aim[2] = A[2]; aim[3] = A[3];
-    if (!S.rsActive) S.beginRoam(this, this.time);
-    else S.aimRoam(this);
-    S.rsDeadline = this.clock() + this.spawnBudgetMs;
-    const r = S.stepRoam(this, R, this.clock, out);
-    if (r === 1) { this.roamFailStreak = 0; return 1; }
-    if (r === 2) return 2;
-    this.roamFailStreak++;
-    if (this.roamFailStreak < ROAM_FALLBACK_AFTER && S.roomsWithCandidates >= 2) return 0;
-    const cap = S.evalCap;
-    S.evalCap = 32; // bounded: this runs inside one frame
-    const ok = S.find(this, A[0], A[1], A[4], A[5], S.hardMin, out, this.time, R);
-    S.evalCap = cap;
-    if (ok) this.roamFailStreak = 0;
-    return ok ? 1 : 0;
-  }
-
   /** One line for the "Get ready" panel and the session record. */
   describe() {
     const L = this.layout;
@@ -1281,10 +1040,9 @@ export class WorldCore {
    * Compact, JSON-safe description of the last build for the session record
    * (`rec.play.world.report`): floors, walls (side, inferred), doors (matched
    * walls, width, bottom, walkable, passable, open, side, where it leads,
-   * pocket), furniture, spawn candidates per tier, nav and build time.
+   * pocket), furniture, nav and build time.
    * Lengths in metres rounded to 1 cm, angles in degrees. Allocates: call it
    * at build time (behind the panel) or at session end, never per frame.
-   * Calling it again later also returns the spawn tiers used so far.
    */
   report() {
     const L = this.layout;
@@ -1317,14 +1075,12 @@ export class WorldCore {
         id: d.id, c: [c2(d.cx), c2(d.cz)], width: c2(d.width), bottom: c2(d.y0 - this.floorY(d.cx, d.cz)), y: [c2(d.y0), c2(d.y1)],
         walls: d.wallIds.slice(), offsets: d.offsets.map(c2), walkable: d.walkable, passable: d.passable, inZone: d.inZone, open: d.open,
         side: d.side, leadsTo: d.leadsTo, pocket: d.pocket >= 0,
-        curtain: !!(L.curtains && L.curtains.some((c) => /** @type {any} */ (c).door === d.id)),
       })),
-      hidden: { rooms: s.hiddenRooms || 0, curtains: L.curtains ? L.curtains.length : 0, pocketCells: s.hiddenPocketCells || 0 },
+      hidden: { rooms: s.hiddenRooms || 0 },
       furniture: L.furniture.map((b) => ({
         label: b.label, c: [c2(b.cx), c2(b.cz)], size: [c2(2 * b.hx), c2(2 * b.hz), c2(b.y1 - b.y0)], y: [c2(b.y0), c2(b.y1)],
         yaw: deg(b.c, b.s), source: b.source, blocks: b.navBlock,
       })),
-      spawn: this.spawner.report(this, this.zone.x, this.zone.z),
       nav: {
         w: nav.w, h: nav.h, cells: nav.count, walkable: nav.walkableCount, regions: nav.regionCount, cell: nav.cell,
         capacity: nav.capacity, capacityUsed: Math.round((nav.count / nav.capacity) * 1000) / 1000,
@@ -1346,7 +1102,7 @@ export class WorldCore {
 
   /**
    * Bytes of the world's preallocated per-cell arrays (nav grid, its heap,
-   * Roam index; a planner built on this grid adds about 36 B per cell).
+   * Roam index).
    */
   memoryBytes() {
     const n = this.nav;

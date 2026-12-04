@@ -1,6 +1,6 @@
-# CQC Pass-Through: project rules
+# In-Home Boxing: project rules
 
-This is a Quest 3 mixed-reality tactical FPS built with three.js r187 and WebXR. It uses plain ES modules and has no build step.
+This is a Quest 3 mixed-reality in-home boxing simulator built with three.js r187 and WebXR, on a scan of the user's house. It uses plain ES modules and has no build step. (It began as a tactical shooter, CQC Pass-Through; that build is in git history on `wip`.)
 
 - **Read first:**
     - `docs/PLAN.md` (the approved plan)
@@ -11,7 +11,7 @@ This is a Quest 3 mixed-reality tactical FPS built with three.js r187 and WebXR.
     - the build must run;
     - `npm test` and `node tests/e2e/emulate.mjs` must pass (Playwright is global: `NODE_PATH=$(npm root -g)`);
     - FEATURES.md must be updated.
-- **Built from scratch.** The CQC, Blackout and Scanner repos are references only, for tested numbers and lessons. Never copy their code.
+- **Built from scratch.** Reference repos are for tested numbers and lessons only. Never copy their code.
 - **Never claim an untested browser API works.** Statuses are planned → implemented → desktop-tested → device-verified. Only the user's headset diagnostics can make something device-verified.
 - **No hitching:**
     - zero allocations per frame;

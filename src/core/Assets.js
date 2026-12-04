@@ -1,8 +1,12 @@
 // @ts-check
 /**
- * Asset loader (docs/CONTRACTS.md "Assets"): the baked weapon and soldier
- * GLBs (KTX2 textures, meshopt geometry) and the sound files, all fetched
- * before Enter with one progress bar.
+ * Asset loader (docs/CONTRACTS.md "Assets"): the GLB models (KTX2 textures,
+ * meshopt geometry) and the sound files listed in assets/manifest.json, all
+ * fetched before Enter with one progress bar.
+ *
+ * b0.1 (the boxing pivot): the manifest is empty (`models: {}`, `sounds: {}`);
+ * the boxing build adds its own assets. Any model id and any sound key are
+ * accepted; a model is kept as `{ scene }`.
  *
  * three.js and its add-ons are imported lazily inside load(), so the pure
  * helpers below (manifest checks, load plan, progress, sound buffers) import
@@ -11,103 +15,42 @@
  * Usage:
  *   const assets = new Assets({ renderer });   // the renderer is needed to pick the KTX2 transcode format
  *   await assets.load((f, label) => bar(f, label));
- *   assets.models.glock.gun / .mag / .manifest; assets.sounds.glockShot -> ArrayBuffer[]
+ *   assets.models[id].scene; assets.sounds[key] -> ArrayBuffer[]
  */
 
-/** @typedef {[number, number, number]} V3 */
-
-/**
- * @typedef {Object} WeaponManifest
- * @property {V3} muzzle
- * @property {V3} ejectionPort
- * @property {V3} ejectDir
- * @property {{ pos: V3, up: V3, fwd: V3 }} grip
- * @property {{ pos: V3, axis: V3 }} magWell
- * @property {V3} magLocalSeat
- * @property {{ travel: number, axis: V3, rackPoint: V3 }} slide
- * @property {{ pivot: V3, axis: V3, pullRad: number }} trigger
- * @property {{ pos: V3 }} [support]
- * @property {{ rear: V3, front: V3 }} sights
- * @property {number} tris
- * @property {Object} textures
- * @property {string[]} parts  names of the _part values 0..4
- */
-
-/**
- * @typedef {Object} SoldierManifest
- * @property {number} height
- * @property {Record<string, string | string[]>} joints
- * @property {{ pos: V3, quat: [number, number, number, number] }} rifleInHand  rifle node transform in the hand_r joint's space
- * @property {V3} rifleSupport  left-hand point, rifle space
- * @property {V3} rifleMuzzle   rifle space
- * @property {string} rifleParent
- */
-
-/**
- * @typedef {{ scene: import('three').Group, gun: import('three').Mesh, mag: import('three').Mesh, manifest: WeaponManifest }} WeaponModel
- * @typedef {{ scene: import('three').Group, mesh: import('three').SkinnedMesh, rifle: import('three').Mesh, manifest: SoldierManifest }} SoldierModel
- */
-
-export const WEAPON_IDS = /** @type {const} */ (['glock', 'akm']);
-export const SOUND_KEYS = /** @type {const} */ ([
-  'glockShot', 'akShot', 'dry', 'dryReset', 'glockMagOut', 'glockMagIn', 'glockRackBack', 'glockRackFwd', 'glockSlideRel',
-  'akMagOut', 'akMagIn', 'akRackBack', 'akRackFwd', 'brassS', 'brassM', 'holsterIn', 'holsterOut', 'cloth', 'enemyShot',
-  'impactWall', 'impactFlesh', 'grunt', 'fall', 'step',
-]);
-const SOLDIER_JOINTS = ['pelvis', 'spine', 'neck', 'head', 'clavL', 'upperArmL', 'lowerArmL', 'handL', 'clavR', 'upperArmR', 'lowerArmR', 'handR',
-  'thighL', 'calfL', 'footL', 'thighR', 'calfR', 'footR'];
-
-/** @param {unknown} v @param {number} n */
-const isVec = (v, n) => Array.isArray(v) && v.length === n && v.every((x) => typeof x === 'number' && Number.isFinite(x));
+/** @typedef {{ scene: import('three').Group }} Model */
 
 /**
  * Check a parsed manifest against the contract. Returns a list of problems
- * (empty = valid).
+ * (empty = valid): version 1, `models` an object of id → GLB path, `sounds` an
+ * object of key → non-empty list of file paths.
  * @param {any} m
  * @returns {string[]}
  */
 export function validateManifest(m) {
   /** @type {string[]} */
   const errs = [];
-  /** @param {boolean} ok @param {string} what */
-  const need = (ok, what) => { if (!ok) errs.push(what); };
   if (!m || typeof m !== 'object') return ['manifest is not an object'];
-  need(m.version === 1, 'version must be 1');
-  for (const id of [...WEAPON_IDS, 'soldier']) need(typeof m.models?.[id] === 'string', `models.${id} missing`);
-  for (const id of WEAPON_IDS) {
-    const w = m.weapons?.[id];
-    if (!w) { errs.push(`weapons.${id} missing`); continue; }
-    for (const k of ['muzzle', 'ejectionPort', 'ejectDir', 'magLocalSeat']) need(isVec(w[k], 3), `weapons.${id}.${k} must be [x,y,z]`);
-    need(isVec(w.grip?.pos, 3) && isVec(w.grip?.up, 3) && isVec(w.grip?.fwd, 3), `weapons.${id}.grip {pos,up,fwd}`);
-    need(isVec(w.magWell?.pos, 3) && isVec(w.magWell?.axis, 3), `weapons.${id}.magWell {pos,axis}`);
-    need(typeof w.slide?.travel === 'number' && w.slide.travel > 0 && isVec(w.slide?.axis, 3) && isVec(w.slide?.rackPoint, 3), `weapons.${id}.slide {travel,axis,rackPoint}`);
-    need(isVec(w.trigger?.pivot, 3) && isVec(w.trigger?.axis, 3) && typeof w.trigger?.pullRad === 'number', `weapons.${id}.trigger {pivot,axis,pullRad}`);
-    need(isVec(w.sights?.rear, 3) && isVec(w.sights?.front, 3), `weapons.${id}.sights {rear,front}`);
-    need(typeof w.tris === 'number' && w.tris > 0 && w.tris <= 30000, `weapons.${id}.tris within 30k`);
-    need(typeof w.textures === 'object', `weapons.${id}.textures`);
-    need(w.muzzle?.[2] < 0, `weapons.${id}.muzzle must be at -Z`);
-  }
-  need(isVec(m.weapons?.akm?.support?.pos, 3), 'weapons.akm.support.pos');
-  const s = m.soldier;
-  if (!s) errs.push('soldier missing');
+  if (m.version !== 1) errs.push('version must be 1');
+  if (!m.models || typeof m.models !== 'object' || Array.isArray(m.models)) errs.push('models must be an object');
+  else for (const [id, url] of Object.entries(m.models)) if (typeof url !== 'string' || !url) errs.push(`models.${id} must be a path`);
+  if (!m.sounds || typeof m.sounds !== 'object' || Array.isArray(m.sounds)) errs.push('sounds must be an object');
   else {
-    need(typeof s.height === 'number' && s.height > 1 && s.height < 2.2, 'soldier.height (m)');
-    for (const j of SOLDIER_JOINTS) need(j === 'spine' ? Array.isArray(s.joints?.spine) && s.joints.spine.length > 0 : typeof s.joints?.[j] === 'string', `soldier.joints.${j}`);
-    need(isVec(s.rifleInHand?.pos, 3) && isVec(s.rifleInHand?.quat, 4), 'soldier.rifleInHand {pos,quat}');
-    need(isVec(s.rifleSupport, 3) && isVec(s.rifleMuzzle, 3), 'soldier.rifleSupport / rifleMuzzle');
+    for (const [k, files] of Object.entries(m.sounds)) {
+      if (!(Array.isArray(files) && files.length > 0 && files.every((f) => typeof f === 'string'))) errs.push(`sounds.${k}`);
+    }
   }
-  for (const k of SOUND_KEYS) need(Array.isArray(m.sounds?.[k]) && m.sounds[k].length > 0 && m.sounds[k].every((/** @type {unknown} */ f) => typeof f === 'string'), `sounds.${k}`);
   return errs;
 }
 
 /**
- * What to fetch: the three models and every distinct sound file once.
+ * What to fetch: every model and every distinct sound file once.
  * @param {any} m manifest
  * @returns {{ models: { id: string, url: string, bytes: number }[], sounds: { url: string, bytes: number }[], soundKeys: Record<string, string[]>, totalBytes: number }}
  */
 export function planLoad(m) {
   const size = (/** @type {string} */ u) => (m.bytes && typeof m.bytes[u] === 'number' ? m.bytes[u] : 20000);
-  const models = [...WEAPON_IDS, 'soldier'].map((id) => ({ id, url: m.models[id], bytes: size(m.models[id]) }));
+  const models = Object.entries(m.models || {}).map(([id, url]) => ({ id, url: /** @type {string} */ (url), bytes: size(/** @type {string} */ (url)) }));
   /** @type {Map<string, number>} */
   const uniq = new Map();
   /** @type {Record<string, string[]>} */
@@ -122,8 +65,7 @@ export function planLoad(m) {
 }
 
 /**
- * Sound buffers per key. A file used by several keys (enemy and player AK
- * shots) gets its own copy for every use after the first, because
+ * Sound buffers per key. A file used by several keys gets its own copy for every use after the first, because
  * decodeAudioData detaches the ArrayBuffer it is given.
  * @param {Record<string, string[]>} soundKeys
  * @param {Map<string, ArrayBuffer>} byUrl
@@ -253,7 +195,7 @@ export class Assets {
     this.base = opt.base ?? './assets/';
     this.transcoderPath = opt.transcoderPath ?? './vendor/three/addons/libs/basis/';
     this.fetch = opt.fetch;
-    /** @type {{ glock?: WeaponModel, akm?: WeaponModel, soldier?: SoldierModel }} */
+    /** @type {Record<string, Model>} */
     this.models = {};
     /** @type {Record<string, ArrayBuffer[]>} */
     this.sounds = {};
@@ -278,6 +220,8 @@ export class Assets {
     const progress = new ProgressTracker(plan.totalBytes, plan.models.length, onProgress);
     progress.emit('manifest');
 
+    if (!plan.models.length && !plan.sounds.length) { this.loaded = true; progress.emit('done'); return this; } // nothing listed (b0.1)
+
     const [{ GLTFLoader }, { KTX2Loader }, { MeshoptDecoder }] = await Promise.all([
       import('three/addons/loaders/GLTFLoader.js'),
       import('three/addons/loaders/KTX2Loader.js'),
@@ -296,20 +240,7 @@ export class Assets {
         const res = await gltf.parseAsync(/** @type {ArrayBuffer} */ (byUrl.get(url)), `${this.base}${url.replace(/[^/]*$/, '')}`);
         const scene = /** @type {import('three').Group} */ (res.scene);
         scene.name = id;
-        if (id === 'soldier') {
-          /** @type {any} */
-          let mesh = null;
-          scene.traverse((o) => { if (!mesh && /** @type {any} */ (o).isSkinnedMesh) mesh = o; });
-          const rifle = scene.getObjectByName('rifle');
-          if (!mesh || !rifle || !(/** @type {any} */ (rifle).isMesh)) throw new Error(`${url}: expected a SkinnedMesh and a 'rifle' mesh`);
-          this.models.soldier = { scene, mesh, rifle: /** @type {any} */ (rifle), manifest: manifest.soldier };
-        } else {
-          const gun = /** @type {any} */ (scene.getObjectByName('gun'));
-          const mag = /** @type {any} */ (scene.getObjectByName('mag'));
-          if (!gun?.isMesh || !mag?.isMesh) throw new Error(`${url}: expected meshes 'gun' and 'mag'`);
-          if (!gun.geometry.attributes._part) throw new Error(`${url}: 'gun' has no _part attribute`);
-          /** @type {any} */ (this.models)[id] = { scene, gun, mag, manifest: manifest.weapons[id] };
-        }
+        this.models[id] = { scene };
         progress.step(url);
       }
       this.sounds = soundBuffers(plan.soundKeys, byUrl);

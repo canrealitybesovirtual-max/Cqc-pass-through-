@@ -1,8 +1,7 @@
 /**
  * Roam (whole-house play, the v0.3 default): the world build without a player
  * zone, centred interior slabs, the never-cropped grid, rooms, the door graph,
- * door distance fields, the edge margin, the sliced bake, the roam spawn
- * search, the skipped "spot" rebuild, and the realign rebuild.
+ * door distance fields, the edge margin, the sliced bake, the skipped "spot" rebuild, and the realign rebuild.
  */
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
@@ -112,7 +111,7 @@ test('door-field path estimate: never shorter than the true path, mean over-esti
   assert.ok(sum / n < 0.15, `mean over-estimate ${(sum / n).toFixed(3)} m (worst ${worst.toFixed(2)})`);
 });
 
-test('pathDistance follows the player in Roam (hearing, spawns): through doors, straight in the own room', () => {
+test('pathDistance follows the player in Roam: through doors, straight in the own room', () => {
   const { b, w } = roamUser();
   const [ax, az] = b.toWorld(2, 2.5), [cx, cz] = b.toWorld(6.0, 5.2);
   w.update(0, 0, null, { player: { head: { x: ax, z: az } } });
@@ -124,61 +123,6 @@ test('pathDistance follows the player in Roam (hearing, spawns): through doors, 
   assert.ok(toC > Math.hypot(3.5, 2) && toC < 8, `A → C through the door (${toC})`);
   assert.ok(Math.abs(toC - back) < 0.3, `symmetric enough (${toC} / ${back})`);
   assert.equal(w.nav.pathDistance(...b.toWorld(2, 9.25)), Infinity, 'the sealed closet');
-});
-
-test('roam spawns from every room centre: never in the player room, ≥ 3.5 m, 5–30 m of path, hidden, no fails', () => {
-  const { b, w } = roamUser();
-  const out = { x: 0, z: 0 };
-  let t = 0;
-  for (const [name, [x, z]] of Object.entries(CENTRES)) {
-    if (name === 'closet') continue;
-    const [hx, hz] = b.toWorld(x, z);
-    for (let k = 0; k < 8; k++) {
-      t += 11000;
-      w.update(0, t, null, { player: { head: { x: hx, z: hz } } });
-      let r = 2, frames = 0;
-      while (r === 2 && frames++ < 20) r = w.spawnRoam(hx, hz, 0, 0, 1, 0, out);
-      assert.equal(r, 1, `${name} #${k}: found`);
-      const sr = roomAt(...toHouse(b, out.x, out.z));
-      assert.notEqual(sr, name, `${name}: not in the player's room`);
-      assert.notEqual(sr, 'closet');
-      assert.ok(Math.hypot(out.x - hx, out.z - hz) >= 3.5);
-      const p = w.pathFromPlayer(out.x, out.z);
-      assert.ok(p >= 5 && p <= 30, `${name}: path ${p}`);
-      assert.ok(!w.spawner.visible(w, w.floorY(hx, hz) + 1.6, hx, hz, out.x, out.z, Math.hypot(out.x - hx, out.z - hz)), 'hidden');
-      assert.equal(w.spawner.lastTier, 3);
-    }
-  }
-  const rep = w.report().spawn;
-  assert.equal(rep.roam, true);
-  assert.ok(rep.recent.every((e) => e.room > 0 && e.playerRoom > 0 && e.room !== e.playerRoom));
-});
-
-test('a walking player: never within 3.5 m of where the head will be in 1 s; a door gap counts as both rooms', () => {
-  const { b, w } = roamUser();
-  const out = { x: 0, z: 0 };
-  // standing in the A–C door gap (x = 4, z 2–2.9): neither A nor C
-  const [dx, dz] = b.toWorld(4.0, 2.45);
-  w.update(0, 1000, null, { player: { head: { x: dx, z: dz } } });
-  const R = w.roamIndex;
-  assert.ok(R.pDoor === 0, 'in door 0');
-  for (let k = 0; k < 10; k++) {
-    w.update(0, 12000 * (k + 1), null, null);
-    let r = 2;
-    while (r === 2) r = w.spawnRoam(dx, dz, 0, 0, 1, 0, out);
-    assert.equal(r, 1);
-    const sr = roomAt(...toHouse(b, out.x, out.z));
-    assert.ok(sr !== 'A' && sr !== 'C', `door gap: spawned in ${sr}`);
-  }
-  // walking from C toward D at 1.4 m/s: the predicted head (1 s ahead) is kept 3.5 m clear too
-  const [hx, hz] = b.toWorld(5.5, 4.5), [vx, vz] = b.dirToWorld(0, 1.4);
-  for (let k = 0; k < 10; k++) {
-    w.update(0, 200000 + 12000 * k, null, { player: { head: { x: hx, z: hz } } });
-    let r = 2;
-    while (r === 2) r = w.spawnRoam(hx, hz, vx, vz, 0, 1, out);
-    if (r !== 1) continue;
-    assert.ok(Math.hypot(out.x - (hx + vx), out.z - (hz + vz)) >= 3.5);
-  }
 });
 
 test('edge margin: real walls are not an edge; an inferred wall and an unmapped doorway are; negative off the map', () => {
@@ -214,15 +158,14 @@ test('edge margin: real walls are not an edge; an inferred wall and an unmapped 
   assert.equal(w3.edgeMargin(5, 5), 99);
 });
 
-test('sliced bake: world.update runs it within the budget; spawns wait for the door fields', () => {
+test('sliced bake: world.update runs it within the budget', () => {
   const b = largeHouse();
   const w = new WorldCore({ roam: true, bakeBudgetMs: 1 });
   w.warmUp();
   const [px, pz] = b.toWorld(12, 5);
   w.build(b.build(), { x: px, z: pz });
   assert.equal(w.bakeDone, false);
-  const out = { x: 0, z: 0 };
-  assert.equal(w.spawnRoam(px, pz, 0, 0, 1, 0, out), 2, 'pending while the fields bake');
+  assert.equal(w.roamIndex.fieldsReady, false, 'pending while the fields bake');
   // the bake keeps its wall-clock deadline; the bounds count only time on the CPU (tests/unit/cpuclock.js)
   let frames = 0;
   const slice = new Timer(), c0 = cpuNow();

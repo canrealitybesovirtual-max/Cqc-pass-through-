@@ -3,7 +3,6 @@ import { VERSION } from '../version.js';
 import { Game, S } from './Game.js';
 import { Loop } from './Loop.js';
 import { PLAY_SYSTEMS } from './Play.js';
-import { MODE_NAME, modeFrom } from '../game/Rules.js';
 import { MODES, attachSession, errText, featuresFor, frameRates, playStyle, requestXR, spaceNote } from '../xr/XRSession.js';
 import { Input } from '../xr/Input.js';
 import { Lifecycle } from '../xr/Lifecycle.js';
@@ -23,8 +22,8 @@ import { CAMERA_NEAR, PLAY_NEAR } from '../core/Renderer.js';
 /** Systems of the probe-style sessions (probe, bounds, vr, setup). */
 const PROBE_SYSTEMS = ['input', 'probe', 'ui', 'render'];
 /**
- * Modes that run the game: `play` (Roam, the whole house, the default Enter MR),
- * `spot` (the stationary v0.2 mode, the page's second button) and `reduced`
+ * Modes that run the house (PlayKit): `play` (Roam, the whole house, the default Enter MR),
+ * `spot` (the stationary build on local-floor; no page button since b0.1) and `reduced`
  * (play's fallback request with fewer features; Roam rules on local-floor).
  */
 const GAME_MODES = new Set(['play', 'spot', 'reduced']);
@@ -41,7 +40,7 @@ const GESTURE_EVENTS = ['selectstart', 'select', 'squeeze'];
  * Composition root for one page: owns the renderer objects and runs one XR
  * session at a time.
  * - Probe-style sessions: test cube, device probes, info panel (Phase 1).
- * - Play (`play` = Roam, `spot`, `reduced`): the game built at load
+ * - Play (`play` = Roam, `spot`, `reduced`): the scanned house, built at load
  *   (`this.play`, a PlayKit from src/app/Play.js, set by main.js once the
  *   preload has built it).
  */
@@ -80,10 +79,6 @@ export class App {
     this.cfg = { depth: false, bodyTracking: false, space: 'auto', scale: 1.0, foveation: 0.5, learn: true };
     /** v0.5: the next play session starts with the walkthrough scan (the page's Scan house button). */
     this.scanNext = false;
-    /** v0.6: the game mode of the next play session ('survival' | 'clear' | 'defend'): the page's buttons set it. */
-    this.gameMode = 'survival';
-    /** `?mode=` (desktop tests): the mode of every play session, whichever button. */
-    this.urlMode = typeof location !== 'undefined' && /[?&]mode=/.test(location.search) ? MODE_NAME[modeFrom(location.search)] : '';
     /** v0.5: the first play in a house with nothing learned starts with the scan (`?scan=0`: never on its own). */
     this.autoScan = true;
     /** @type {XRSession|null} */ this.session = null;
@@ -131,7 +126,7 @@ export class App {
     const r = this.gfx.renderer;
     const rec = newRecord({ mode, version: VERSION, requested: featuresFor(mode, this.cfg) });
     const kit = GAME_MODES.has(mode) ? this.play : null;
-    if (GAME_MODES.has(mode) && !kit) rec.errors.push('play: the game was not built at load (preload failed?); running the probe scene');
+    if (GAME_MODES.has(mode) && !kit) rec.errors.push('play: the house was not built at load (preload failed?); running the probe scene');
     this.rec = rec;
     this.session = session;
     this.mode = mode;
@@ -160,7 +155,7 @@ export class App {
     // session with no lifecycle, no record and the menu stuck in 'entering'.
     try {
       collectSession(rec, session, r, this.gfx.gl, att);
-      // Play: near plane 0.02 m (the AKM's stock clipped the face at 0.05). three passes camera.near to the
+      // Play: near plane 0.02 m (things held at the face clip at 0.05). three passes camera.near to the
       // session's depthNear; with the depth handed to it, it would use the depth data's own values. v0.5: play
       // asks for depth-sensing for the house learner, which reads it itself (DepthTap): three never sees it
       // unless dynamic occlusion is on (cfg.depth), so the near plane, the clear and the frame stay as without.
@@ -198,7 +193,7 @@ export class App {
       return;
     }
     this.game.send('started');
-    this.page.inXR(mode, !!kit, note, kit ? playStyle(mode) : '');
+    this.page.inXR(mode, !!kit, note);
     if (this.probes) this.probes.start().catch((e) => this.error(`probe start: ${errText(e)}`));
   }
 
@@ -233,7 +228,7 @@ export class App {
   }
 
   /**
-   * Play session: the game built at load, in the contract's system order.
+   * Play session: the house built at load (PlayKit), in the contract's system order.
    * @param {import('./Play.js').PlayKit} kit @param {XRSession} session @param {XRReferenceSpace} space @param {any} rec
    * @param {PerfMonitor} perf @param {Loop} loop @param {any} cam
    * @param {{ roam: boolean, spaceName: string, spaceNote: string|null }} how Roam or spot rules; the space in use; the boundary note
@@ -266,18 +261,16 @@ export class App {
     this.watchAudio(kit, session, rec);
     const scan = this.scanNext ? 'explicit' : this.autoScan ? 'auto' : 'off';
     this.scanNext = false;
-    const gameMode = this.urlMode || this.gameMode;
-    this.gameMode = 'survival';
-    kit.begin({ session, space, rec, perf, warmed: this.preload ? this.preload.warmed : [], ...how, scan, liveDepth: this.liveDepth, gameMode });
+    kit.begin({ session, space, rec, perf, warmed: this.preload ? this.preload.warmed : [], ...how, scan, liveDepth: this.liveDepth });
     for (const s of kit.systems()) loop.add(s);
     loop.add({
       name: 'ui',
       update: (dt, t, f, c) => {
-        kit.uiUpdate(dt, t, f, c); // the watch
-        // App's opaque "Get ready" card until the round starts, then GameSession's messages
+        kit.uiUpdate(dt, t, f, c); // the exit hold
+        // App's opaque "Get ready" card while the room is read and built (and the scan's first seconds)
         const lines = kit.panelLines(), card = this.card;
         if (lines) {
-          // shown again (the rebuild after the spot step): placed afresh in front of the eyes
+          // shown again (after a hidden stretch): placed afresh in front of the eyes
           if (!card.mesh.visible) { card.mesh.visible = true; card.placed = false; }
           if (lines !== card.lines) card.setLines(/** @type {string[]} */ (lines));
           card.follow(cam, dt);

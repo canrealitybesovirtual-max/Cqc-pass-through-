@@ -7,9 +7,8 @@ import { checkSupport } from './debug/CapabilityLog.js';
 import { Diagnostics } from './debug/Diagnostics.js';
 import { Uploader, uploadEnabled } from './debug/Upload.js';
 import { HomePage } from './ui/HomePage.js';
-import { PlayKit, gripFitFromParams, watchFitFromParams } from './app/Play.js';
+import { PlayKit } from './app/Play.js';
 import { loadFixture, normalizeSnapshot, hydrateSnapshot } from './world/World.js';
-import { loadDecalAtlas } from './fx/Look.js';
 
 const params = new URLSearchParams(location.search);
 const dev = params.has('dev') || location.hostname === 'localhost' || location.hostname === '127.0.0.1';
@@ -73,33 +72,26 @@ async function boot() {
   app.game.send('ready');
   /** @type {any} */ (window).__app = app; // for chrome://inspect
 
-  if (!willLoad) { upload.retryPending(); return; } // nothing to enter: do not download the game files
+  if (!willLoad) { upload.retryPending(); return; } // nothing to enter: do not download the app files
   const p = await preload({
     renderer: gfx.renderer,
     scene: gfx.scene,
     camera: gfx.camera,
     onProgress: (f, label) => page.loading(f, label),
-    // The whole game is built here, once: world (occluder + dev overlay: world.warmMeshes()), player, weapons (views, gloves,
-    // holster, FX pools), enemy pool, game session (ring, tint, messages), the watch (and its sounds). The warm-up then
-    // compiles, uploads and draws all of it (with scene.environment, the PMREM room made in createRenderer) before
-    // Enter MR is enabled; nothing is built or re-keyed after this.
+    // The house session is built here, once: the world (occluder + dev overlay: world.warmMeshes()), the player, the
+    // learner's depth tap and the scan tint. The warm-up then compiles, uploads and draws all of it (with
+    // scene.environment, the PMREM room made in createRenderer) before Enter MR is enabled; nothing is built or
+    // re-keyed after this.
     buildPools: async (assets, audio) => {
       const fixture = await fixtureFor(diag);
-      // the decal atlas (bullet holes per real material) is drawn in a worker; uploaded by the warm-up
-      const atlas = await loadDecalAtlas();
-      // ?gripPitch=<deg>&gripY=<m>&gripZ=<m>: the grip fit escape hatch (both guns, over the saved fit, never saved; rec.play.grip);
-      // ?gloves=0: no gloved hands; ?watchBack/Out/Tilt/Scale, ?bracelet=0: the watch on the wrist; ?worker=0: the world
-      // builds on this thread (A/B only); ?scan=0: never start with the walkthrough scan on its own
-      const kit = new PlayKit({ gfx, assets, audio, input: app.input, fixture, grip: gripFitFromParams(params),
-        gloves: params.get('gloves') !== '0', watchFit: watchFitFromParams(params), bracelet: params.get('bracelet') !== '0',
-        difficultyFromUrl: params.has('difficulty'), storage, atlas, worldWorker: params.get('worker') !== '0',
-        learn: params.get('learn') !== '0' }); // v0.5: ?learn=0 = Space Setup only (no scan, no learner)
+      // ?worker=0: the world builds on this thread (A/B only); ?learn=0: Space Setup only (no scan, no learner);
+      // ?scan=0: never start with the walkthrough scan on its own
+      const kit = new PlayKit({ gfx, assets, audio, input: app.input, fixture, storage, worldWorker: params.get('worker') !== '0',
+        learn: params.get('learn') !== '0' });
       app.play = kit;
-      kit.setWarm(true); // every pool shown (and culling off) for the warm-up draw
-      return [...kit.warmObjects(), app.card.mesh]; // v0.5: the play card's glyph board too (its buffers exist before Enter)
+      kit.setWarm(true); // every pool shown for the warm-up draw
+      return [...kit.warmObjects(), app.card.mesh]; // the card's glyph board too (its buffers exist before Enter)
     },
-    // v0.4: Rapier import + init, the item kinds and the contact warm-up, before the GPU warm-up (?physics=off: the v0.3 rules)
-    physics: () => (app.play ? app.play.initPhysics({ off: params.get('physics') === 'off' }) : null),
   });
   upload.retryPending(); // uploads that failed last time (after the load: they never compete with the downloads)
   if (app.play) app.play.setWarm(false);

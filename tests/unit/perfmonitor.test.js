@@ -257,7 +257,7 @@ test('v0.6: a refresh-rate switch settles: missed intervals in the window are ga
   assert.equal(pm.exportHitches().total, 1);
 });
 
-test('v0.6: hitch entries carry draw calls, the phase, enemies alive and a cause class; misses by phase', () => {
+test('v0.6: hitch entries carry draw calls, the phase, the game counter and a cause class; misses by phase', () => {
   const { pm, clock } = make();
   pm.tag = 2; pm.alive = 3;
   drive(pm, clock, [13.9, 13.9, 30, 13.9], 2);
@@ -265,15 +265,15 @@ test('v0.6: hitch entries carry draw calls, the phase, enemies alive and a cause
   drive(pm, clock, [13.9, 30, 13.9], 12);
   const e = pm.exportHitches().entries;
   assert.equal(e.length, 2);
-  assert.equal(e[0].phase, 'fight');
+  assert.equal(e[0].phase, 'play');
   assert.equal(e[0].alive, 3);
   assert.equal(e[0].calls, 10);
   assert.equal(e[0].cls, 'outside', 'a miss at 2 ms of CPU is outside our callback');
-  assert.equal(e[1].phase, 'break');
+  assert.equal(e[1].phase, 'card');
   assert.equal(e[1].cls, 'cpu', '12 ms of CPU is ours');
   const by = pm.sessionReport().byPhase;
-  assert.equal(by.fight.missed, 1);
-  assert.equal(by.fight.missedCpu, 0);
-  assert.equal(by.break.missedCpu, 1);
-  assert.ok(by.fight.frames >= 3);
+  assert.equal(by.play.missed, 1);
+  assert.equal(by.play.missedCpu, 0);
+  assert.equal(by.card.missedCpu, 1);
+  assert.ok(by.play.frames >= 3);
 });

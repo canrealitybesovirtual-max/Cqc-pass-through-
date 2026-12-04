@@ -6,8 +6,7 @@
  * covers six rooms split by interior walls; one room is a sealed closet; a
  * few labels are null; the whole house is yawed 17° in the reference space.
  *
- * Measures build time, raycasts and A* expansions per ms in Node (desktop),
- * as a reference for the on-device quota (PLAN §9: ≤ 0.4 ms of A* per frame).
+ * Measures build time and raycasts in Node (desktop).
  */
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
@@ -48,21 +47,11 @@ test('111 m² multi-room house: layout, connectivity through doors, sealed close
   assert.ok(g.flags[closet] & NAV_WALK);
   assert.equal(g.pathDist[closet], Infinity, 'the sealed closet is unreachable');
   assert.ok(Math.abs(w.floorY(...b.toWorld(13.5, 1.5)) - F2) < 1e-3, 'second floor height');
-  t.diagnostic(`build ${w.stats.buildMs.toFixed(1)} ms (first build, cold JIT): ${g.w}×${g.h} = ${g.count} cells, ${g.walkableCount} walkable, ${w.stats.shapes} shapes, ${w.stats.spawnCandidates} spawn candidates`);
+  t.diagnostic(`build ${w.stats.buildMs.toFixed(1)} ms (first build, cold JIT): ${g.w}×${g.h} = ${g.count} cells, ${g.walkableCount} walkable, ${w.stats.shapes} shapes`);
 
-  // Spawn: from the player looking at the A–C door, the best spawn is hidden behind a door.
-  const out = { x: 0, z: 0 };
-  const [vx, vz] = b.dirToWorld(-1, 0);
-  for (let k = 0; k < 20; k++) {
-    w.update(0, k * 11000);
-    assert.ok(w.findSpawn(px, pz, vx, vz, 4, out));
-    assert.equal(w.spawner.lastTier, 3);
-    assert.ok(w.nav.isReachable(out.x, out.z));
-    assert.ok(Math.hypot(out.x - px, out.z - pz) >= 4);
-  }
 });
 
-test('performance in Node: build, raycasts, spawn queries and A* expansions per ms', (t) => {
+test('performance in Node: build and raycasts', (t) => {
   const b = bigHouse();
   const snap = b.build();
   const w = new WorldCore();
@@ -84,49 +73,8 @@ test('performance in Node: build, raycasts, spawn queries and A* expansions per 
   const rayUs = ((now() - t1) * 1000) / R;
   assert.equal(hits, R, 'every ray in a closed house hits something');
 
-  const t2 = now();
-  const out = { x: 0, z: 0 };
-  const S = 200;
-  for (let i = 0; i < S; i++) { w.update(0, i * 11000); w.findSpawn(px, pz, Math.cos(i), Math.sin(i), 4, out); }
-  const spawnUs = ((now() - t2) * 1000) / S;
-
-  // A*: random reachable pairs, sliced at 1000 expansions per step like a frame quota.
-  const g = w.nav, p = w.createPlanner();
-  // Pairs within the largest region (the player zone can split a room into regions an enemy can't cross).
-  const byRegion = new Map();
-  for (let i = 0; i < g.count; i++) {
-    if (!(g.flags[i] & NAV_WALK) || g.pathDist[i] === Infinity) continue;
-    if (!byRegion.has(g.region[i])) byRegion.set(g.region[i], []);
-    byRegion.get(g.region[i]).push(i);
-  }
-  const cells = [...byRegion.values()].sort((a, b) => b.length - a.length)[0];
-  let seed = 12345;
-  const rnd = () => ((seed = (seed * 1664525 + 1013904223) >>> 0) / 4294967296);
-  const pair = () => [cells[Math.floor(rnd() * cells.length)], cells[Math.floor(rnd() * cells.length)]];
-  const outPath = new Float32Array(128);
-  const runSearches = (n) => {
-    let steps = 0, maxStep = 0, found = 0;
-    for (let k = 0; k < n; k++) {
-      const [s, e] = pair();
-      p.request(0, g.centerX(s), g.centerZ(s), g.centerX(e), g.centerZ(e));
-      while (p.pending()) { const ts = now(); p.step(1000); maxStep = Math.max(maxStep, now() - ts); steps++; }
-      if (p.result(0, outPath) >= 2) found++;
-    }
-    return { steps, maxStep, found };
-  };
-  runSearches(50); // warm
-  const e0 = p.stats.expansions, d0 = p.stats.direct;
-  const t3 = now();
-  const r = runSearches(400);
-  const ms = now() - t3;
-  const expansions = p.stats.expansions - e0;
-  assert.equal(r.found, 400, 'every reachable pair has a path');
-  const perMs = expansions / ms;
-  t.diagnostic(`build ${buildMs.toFixed(2)} ms warm (${g.count} cells); raycast ${rayUs.toFixed(2)} µs; findSpawn ${spawnUs.toFixed(1)} µs`);
-  t.diagnostic(`A*: ${expansions} expansions in ${ms.toFixed(1)} ms = ${Math.round(perMs)} expansions/ms; ${p.stats.direct - d0} of 400 direct; worst 1000-expansion step ${r.maxStep.toFixed(2)} ms`);
+  t.diagnostic(`build ${buildMs.toFixed(2)} ms warm (${w.nav.count} cells); raycast ${rayUs.toFixed(2)} µs`);
   // Loose bounds (desktop Node), to catch regressions rather than to measure the Quest.
   assert.ok(buildMs < 150, `build ${buildMs} ms`);
   assert.ok(rayUs < 20, `raycast ${rayUs} µs`);
-  assert.ok(spawnUs < 2000, `findSpawn ${spawnUs} µs`);
-  assert.ok(perMs > 500, `A* ${perMs} expansions/ms`);
 });
