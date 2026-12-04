@@ -36,7 +36,11 @@ export const SQUEEZE_GRAB = 0.55;
 export const SQUEEZE_RELEASE = 0.35;
 
 /** Hand joints read for the fist (WebXR Hand Input names). */
-export const JOINTS = Object.freeze(['wrist', 'middle-finger-phalanx-proximal', 'index-finger-metacarpal', 'pinky-finger-metacarpal']);
+export const JOINTS = Object.freeze(['wrist',
+  'thumb-metacarpal', 'thumb-phalanx-proximal', 'thumb-phalanx-distal', 'thumb-tip',
+  ...['index', 'middle', 'ring', 'pinky'].flatMap((f) => ['metacarpal', 'phalanx-proximal', 'phalanx-intermediate', 'phalanx-distal', 'tip'].map((b) => `${f}-finger-${b}`))]);
+/** Indices into JOINTS used for the fist. */
+const WRIST = 0, MID_PROX = 11, INDEX_META = 5, PINKY_META = 20;
 
 /** @returns {HandState} */
 function hand() {
@@ -49,7 +53,8 @@ function hand() {
     triggerHeld: false, squeezeHeld: false, aHeldS: 0, bHeldS: 0,
     _a: false, _b: false, _stick: false,
     hasFist: false, fist: new Float32Array(16), /** 'controller' | 'hand' | '' */ fistFrom: '',
-    /** @type {any} */ _hand: null, /** @type {any[]|null} */ _spaces: null, _jp: new Float32Array(JOINTS.length * 16),
+    /** @type {any} */ _hand: null, /** @type {any[]|null} */ _spaces: null,     /** A tracked hand's joints this frame (JOINTS order, 16 floats each) and radii (m). */
+    hasJoints: false, joints: new Float32Array(JOINTS.length * 16), radii: new Float32Array(JOINTS.length),
   };
 }
 
@@ -70,7 +75,7 @@ export class Input {
   update(session, frame, space, dt = 0) {
     const L = this.left, R = this.right;
     L.present = R.present = false;
-    L.hasGrip = R.hasGrip = L.hasRay = R.hasRay = L.hasFist = R.hasFist = false;
+    L.hasGrip = R.hasGrip = L.hasRay = R.hasRay = L.hasFist = R.hasFist = L.hasJoints = R.hasJoints = false;
     L.fistFrom = R.fistFrom = '';
     this.hands = 0;
     const srcs = session.inputSources;
@@ -144,30 +149,33 @@ function edges(h, dt) {
  */
 export function handFist(h, hand, frame, space, left) {
   if (h._hand !== hand) { h._hand = hand; h._spaces = JOINTS.map((n) => hand.get(n)); }
-  const S = /** @type {any[]} */ (h._spaces), J = h._jp;
+  const S = /** @type {any[]} */ (h._spaces), J = h.joints;
   for (let k = 0; k < S.length; k++) if (!S[k]) return;
   let ok = false;
   if (typeof frame.fillPoses === 'function') { try { ok = frame.fillPoses(S, space, J); } catch { ok = false; } }
   else {
     ok = true;
-    for (let k = 0; k < S.length && ok; k++) { const p = frame.getJointPose(S[k], space); if (p) J.set(p.transform.matrix, k * 16); else ok = false; }
+    for (let k = 0; k < S.length && ok; k++) { const p = frame.getJointPose(S[k], space); if (p) { J.set(p.transform.matrix, k * 16); h.radii[k] = p.radius || 0.01; } else ok = false; }
   }
   if (!ok) return;
+  if (typeof frame.fillJointRadii === 'function') { try { if (!frame.fillJointRadii(S, h.radii)) h.radii.fill(0.01); } catch { h.radii.fill(0.01); } }
+  h.hasJoints = true;
   fistFromJoints(J, left, h.fist);
   h.hasFist = true; h.fistFrom = 'hand';
 }
 
 /**
- * The fist frame from joint matrices (JOINTS order, 16 floats each, column-major; only translations are used).
+ * The fist frame from the hand's joint matrices (JOINTS order, 16 floats each, column-major; only translations are used).
  * Pure; exported for tests.
  * @param {ArrayLike<number>} J @param {boolean} left @param {Float32Array} out
  */
 export function fistFromJoints(J, left, out) {
-  const wx = J[12], wy = J[13], wz = J[14], mx = J[28], my = J[29], mz = J[30];
+  const w = WRIST * 16 + 12, m = MID_PROX * 16 + 12, ix = INDEX_META * 16 + 12, px = PINKY_META * 16 + 12;
+  const wx = J[w], wy = J[w + 1], wz = J[w + 2], mx = J[m], my = J[m + 1], mz = J[m + 2];
   // forward: wrist → middle knuckle; across: pinky → index (the thumb side)
   let fx = mx - wx, fy = my - wy, fz = mz - wz;
   const fl = Math.hypot(fx, fy, fz) || 1; fx /= fl; fy /= fl; fz /= fl;
-  let lx = J[44] - J[60], ly = J[45] - J[61], lz = J[46] - J[62];
+  const lx = J[ix] - J[px], ly = J[ix + 1] - J[px + 1], lz = J[ix + 2] - J[px + 2];
   // back of the hand: f × l (right hand), l × f (left)
   let ux = fy * lz - fz * ly, uy = fz * lx - fx * lz, uz = fx * ly - fy * lx;
   if (left) { ux = -ux; uy = -uy; uz = -uz; }

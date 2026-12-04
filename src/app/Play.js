@@ -15,7 +15,7 @@ import { ScanTint } from '../ui/ScanTint.js';
 import { Boxer, RING_R } from '../boxing/Boxer.js';
 import { parseGoreData } from '../boxing/GoreData.js';
 import { HitFlash } from '../boxing/HitFlash.js';
-import { GloveView } from '../boxing/GloveView.js';
+import { HandOccluder } from '../boxing/HandOccluder.js';
 
 /**
  * The learned overlay as the world used it, for the record (so the desktop replay of the user's house can rebuild
@@ -180,8 +180,8 @@ export class PlayKit {
     this.boxerKeep = false;
     // b0.4: his punches on you (a red flash), and the fight's sounds and haptics (functions made once, not per frame)
     this.hitFlash = new HitFlash(scene);
-    /** b0.5: your gloves, on your controllers or tracked hands (you see your fists in front of him). */
-    this.gloves = new GloveView(scene);
+    /** b0.5: your real hands cut him away where they are in front of him (depth-only stand-ins; passthrough shows the hands). */
+    this.hands = new HandOccluder(scene);
     if (this.boxer) {
       const au = () => this.audio, inp = () => this.ctx.input;
       this.boxer.fx = {
@@ -252,7 +252,7 @@ export class PlayKit {
 
   /** Everything the warm-up must draw (all already in the scene). */
   warmObjects() {
-    return [...this.worldMeshes, this.scanTint.mesh, this.hitFlash.mesh, ...this.gloves.meshes, ...(this.boxer ? this.boxer.warmObjects() : [])];
+    return [...this.worldMeshes, this.scanTint.mesh, this.hitFlash.mesh, ...this.hands.meshes, ...(this.boxer ? this.boxer.warmObjects() : [])];
   }
 
   /**
@@ -262,7 +262,7 @@ export class PlayKit {
   setWarm(on) {
     this.scanTint.show(on);
     this.hitFlash.setWarm(on);
-    this.gloves.setWarm(on);
+    this.hands.setWarm(on);
     if (this.boxer) this.boxer.setWarm(on);
   }
 
@@ -842,7 +842,7 @@ export class PlayKit {
    */
   boxingUpdate(dt, t) {
     const B = this.boxer, P = this.player;
-    this.gloves.update(this.ctx.input, this.step === STEP.PLAY && !this.scanS.on);
+    this.hands.update(this.ctx.input, this.step === STEP.PLAY && !this.scanS.on);
     if (!B || this.step !== STEP.PLAY || this.scanS.on || !P.valid) return;
     // hold A (right) 1 s: his ring moves to in front of the player (he keeps his damage)
     const Rh = this.ctx.input ? this.ctx.input.right : null;
@@ -941,7 +941,7 @@ export class PlayKit {
     if (this.boxer) this.boxer.hide();
     this.boxerPlaced = false;
     this.hitFlash.reset();
-    this.gloves.hide();
+    this.hands.hide();
     this.scanTint.show(false);
     this.scanS.on = false;
     this._bq.active = false;

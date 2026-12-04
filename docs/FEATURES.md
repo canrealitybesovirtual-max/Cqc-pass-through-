@@ -2,17 +2,18 @@
 
 Each item moves through four statuses: **planned → implemented → desktop-tested → device-verified**. Anything that depends on a LIKELY or UNRELIABLE browser API is not done until it is device-verified on the Quest 3. Phases are defined in [PLAN.md](PLAN.md) §12.
 
-## b0.5: your gloves, and bare-hand tracking
+## b0.5: your real hands in front of him, and bare-hand tracking
 
 | Item | Status | Notes |
 |---|---|---|
-| Boxing gloves drawn on your fists (16 oz red leather, white band, thumb; built in code), so your fists show in front of him instead of vanishing behind his body; the punching face sits on the hit sphere | desktop-tested | e2e (at the grip on both hands) + headless render |
-| Controllers: glove at the grip with the pointing ray's rotation (knuckles forward when you punch) | desktop-tested | Node; the angle needs a headset check |
-| Hand tracking: put the controllers down and punch with bare hands; the glove pose comes from the wrist, middle knuckle and index/pinky joints (one `fillPoses` call). Hold-A-to-move needs a controller | implemented | Node with fake joints; IWER has no hands, so headset only |
+| Your real hands show in front of him: invisible depth-only stand-ins of each hand and forearm cut him away where your hand is nearer, so the passthrough shows the real hand (behind his body he still covers it). b0.5's drawn gloves were removed (the user did not want them) | desktop-tested | e2e (stand-ins at both fists, no colour); the look is headset only |
+| Tracked hands: a sphere per joint (tracked radius) and rods along every bone, the knuckle webbing and the palm, and the forearm | implemented | Node with fake joints; IWER has no hands |
+| Controllers: a 7 cm sphere round the fist and controller, the forearm behind it | desktop-tested | e2e |
+| Bare-hand punching: put the controllers down; the hit sphere follows your fist from the wrist, knuckle and metacarpal joints. Hold-A-to-move needs a controller | implemented | Node; headset only |
 
 ### Ask in the headset (keep it short)
-- Are both gloves on your fists, pointing the way your knuckles point?
-- Put the controllers down: do the gloves follow your bare hands, and do punches land?
+- Do your real hands and forearms show in front of him, and does he still cover them when your fist is behind his head?
+- Controllers down: do bare-hand punches land?
 
 ## b0.4: he fights back (sound, physical flinch, real defence, pressure, walls, shoulders)
 
